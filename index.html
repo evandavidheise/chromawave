@@ -699,7 +699,7 @@ function amProfile(){
   AM_PROFILE=loadProfile(new TextDecoder().decode(u))}
  return AM_PROFILE}
 
-async function enhanceWav(buf,am){
+async function enhanceWav(buf,am,opts={}){
  const progress=p=>{$('fill').style.width=(p*100).toFixed(1)+'%';stat('Improving sound... '+Math.round(p*100)+'%')};
  const blob=am.prof
   ? await processWav(buf,amProfile(),am.repan,progress)
@@ -708,7 +708,20 @@ async function enhanceWav(buf,am){
  if(!ref||!processed)throw Error('Cannot read WAV for audio alignment');
  const reference=ref.sampleRate===processed.sampleRate?ref.channels:enhResample(ref.channels,ref.sampleRate,processed.sampleRate);
  const aligned=syncAlign(reference,processed.channels,processed.sampleRate,'Sound alignment');
- return makeWav(aligned.ch,processed.sampleRate,new DataView(raw).getUint16(34,true))}
+ const bits=new DataView(raw).getUint16(34,true);
+ const fin=opts.finalMask===false?aligned.ch:await finalMaskPass(aligned.ch,processed.sampleRate,bits,am);
+ return makeWav(fin,processed.sampleRate,bits)}
+
+// Final masking stage: the fully processed, combined audio goes through the mask one last time
+// before it reaches the listener. Only runs when the mask is enabled; it is a gain stage, so the
+// pre-mask signal is the alignment reference and timing is verified again afterwards.
+async function finalMaskPass(ch,rate,bits,am){
+ if(!am||!am.prof)return ch;
+ log('Final masking stage: running the combined audio through the mask one last time.');
+ const blob=await processWav(makeWav(ch,rate,bits),amProfile(),false,p=>{$('fill').style.width=(p*100).toFixed(1)+'%';stat('Final masking... '+Math.round(p*100)+'%')});
+ const pw=parseWav(await blob.arrayBuffer());
+ if(!pw)throw Error('Cannot read WAV after final masking');
+ return syncAlign(ch,pw.channels,rate,'Final mask alignment').ch}
 
 function enhRms(chs){let s=0,n=0;for(const d of chs){for(let i=0;i<d.length;i++)s+=d[i]*d[i];n+=d.length}return Math.sqrt(s/(n||1))||1}
 function enhResample(chs,inRate,outRate){
@@ -1121,7 +1134,7 @@ async function buildEnhancedAudio(mp,info,a,base){
  if(wRate!==src.sampleRate)log(`Converting audio to ${wRate} Hz before processing.`);
  log(`Processing format: ${wRate} Hz, ${wBits===32?'32-bit float':wBits+'-bit PCM'}.`);
  const wIn=wRate===src.sampleRate?src.channels:await resampleAudioOnly(src.channels,src.sampleRate,wRate);
- const wavOut=await enhanceWav(makeWav(wIn,wRate,wBits),AM),pw=parseWav(wavOut);
+ const wavOut=await enhanceWav(makeWav(wIn,wRate,wBits),AM,{finalMask:false}),pw=parseWav(wavOut);
  let out={ch:pw.channels,rate:pw.sampleRate};
  const pick=await pickAudioEnc(nc,out.rate);
  if(!pick)throw Error('this browser has no audio encoder for '+nc+' channel(s)');
@@ -1129,6 +1142,7 @@ async function buildEnhancedAudio(mp,info,a,base){
   out={ch:enhResample(out.ch,out.rate,pick.rate),rate:pick.rate}}
  log(`Audio is re-encoded as ${pick.key.toUpperCase()} at ${pick.rate} Hz (high bitrate to stay close to the WAV result).`);
  stat('Encoding audio...');
+ out.ch=await finalMaskPass(out.ch,out.rate,wBits,AM);
  const reference=src.sampleRate===out.rate?src.channels:enhResample(src.channels,src.sampleRate,out.rate);
  out.ch=syncAlign(reference,out.ch,out.rate,'Final-rate audio alignment').ch;
  const e=await encodeAudio(out.ch,out.rate,pick.cfg);

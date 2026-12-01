@@ -709,8 +709,40 @@ async function enhanceWav(buf,am,opts={}){
  const reference=ref.sampleRate===processed.sampleRate?ref.channels:enhResample(ref.channels,ref.sampleRate,processed.sampleRate);
  const aligned=syncAlign(reference,processed.channels,processed.sampleRate,'Sound alignment');
  const bits=new DataView(raw).getUint16(34,true);
- const fin=opts.finalMask===false?aligned.ch:await finalMaskPass(aligned.ch,processed.sampleRate,bits,am);
+ const fin=opts.finalMask===false?aligned.ch:await finalMaskPass(matchMidSideLoudness(aligned.ch,reference,processed.sampleRate),processed.sampleRate,bits,am);
  return makeWav(fin,processed.sampleRate,bits)}
+
+// Before the final mask: set the RMS loudness of the mid (L+R)/2 and side (L-R)/2 signals to exactly
+// that of the original audio (mono: the single channel is treated as mid). Gains are plain linear
+// scalars, so the stereo image and timing are untouched. Samples past full scale are hard-clipped at
+// +/-1.0 for every bit depth (no overall trim), so 32-bit behaves like 16/24-bit.
+// Short-term (~20 ms block) loudness follower: a smooth gain curve, refined over a few passes, makes the
+// block RMS of x follow that of r, so raised noise floors or lifted quiet passages come back down to the
+// original's level instead of only matching one whole-file average.
+function matchLoudnessEnvelope(x,r,B){
+ const n=x.length,nb=Math.max(1,Math.ceil(n/B)),rr=new Float64Array(nb),g=new Float64Array(nb);
+ for(let b=0;b<nb;b++){const a=b*B,e=Math.min(n,a+B);let s=0,c=0;for(let i=a;i<e&&i<r.length;i++){s+=r[i]*r[i];c++}rr[b]=c?Math.sqrt(s/c):-1}
+ for(let pass=0;pass<4;pass++){
+  for(let b=0;b<nb;b++){const a=b*B,e=Math.min(n,a+B);let s=0;for(let i=a;i<e;i++)s+=x[i]*x[i];const cr=Math.sqrt(s/(e-a));
+   g[b]=rr[b]<0||cr<1e-9?1:Math.min(100,Math.max(0.001,rr[b]/cr))}
+  for(let i=0;i<n;i++){const p=(i+0.5)/B-0.5,b0=Math.floor(p),t=p-b0,i0=b0<0?0:b0,i1=Math.min(nb-1,b0+1);
+   x[i]*=g[i0]*(1-t)+g[i1]*t}}}
+function matchMidSideLoudness(ch,ref,rate){
+ if(!ref||!ref.length||!ch.length||ch.length!==ref.length||ch.length>2)return ch;
+ const rms=a=>{let s=0;for(let i=0;i<a.length;i++)s+=a[i]*a[i];return Math.sqrt(s/(a.length||1))};
+ const ms=c=>{const n=c[0].length,m=new Float32Array(n),sd=new Float32Array(n);
+  if(c.length===1){m.set(c[0]);return [m,sd]}
+  for(let i=0;i<n;i++){m[i]=(c[0][i]+c[1][i])/2;sd[i]=(c[0][i]-c[1][i])/2}return [m,sd]};
+ const [rm,rs]=ms(ref),[cm,cs]=ms(ch);
+ matchLoudnessEnvelope(cm,rm,Math.max(64,Math.round((rate||48000)*0.02)));matchLoudnessEnvelope(cs,rs,Math.max(64,Math.round((rate||48000)*0.02)));
+ const gm=rms(cm)>1e-12?rms(rm)/rms(cm):1,gs=rms(cs)>1e-12?rms(rs)/rms(cs):1;
+ const n=cm.length,out=ch.length===1?[new Float32Array(n)]:[new Float32Array(n),new Float32Array(n)];
+ let pk=0;const cl=x=>x>1?1:x<-1?-1:x;
+ for(let i=0;i<n;i++){const m=cm[i]*gm,sd=cs[i]*gs;
+  if(out.length===1){out[0][i]=cl(m);pk=Math.max(pk,Math.abs(m))}
+  else{const l=m+sd,r=m-sd;out[0][i]=cl(l);out[1][i]=cl(r);pk=Math.max(pk,Math.abs(l),Math.abs(r))}}
+ log(`Mid/side loudness match (20 ms blocks + whole-file) before final mask: final trim mid ${(20*Math.log10(gm)).toFixed(2)} dB, side ${(20*Math.log10(gs)).toFixed(2)} dB`+(pk>1?`; peaks reach ${(20*Math.log10(pk)).toFixed(2)} dBFS and are clipped at full scale, same as 16/24-bit`:'')+'.');
+ return out}
 
 // Final masking stage: the fully processed, combined audio goes through the mask one last time
 // before it reaches the listener. Only runs when the mask is enabled; it is a gain stage, so the
@@ -1142,8 +1174,8 @@ async function buildEnhancedAudio(mp,info,a,base){
   out={ch:enhResample(out.ch,out.rate,pick.rate),rate:pick.rate}}
  log(`Audio is re-encoded as ${pick.key.toUpperCase()} at ${pick.rate} Hz (high bitrate to stay close to the WAV result).`);
  stat('Encoding audio...');
- out.ch=await finalMaskPass(out.ch,out.rate,wBits,AM);
  const reference=src.sampleRate===out.rate?src.channels:enhResample(src.channels,src.sampleRate,out.rate);
+ out.ch=await finalMaskPass(AM&&AM.prof?matchMidSideLoudness(out.ch,reference,out.rate):out.ch,out.rate,wBits,AM);
  out.ch=syncAlign(reference,out.ch,out.rate,'Final-rate audio alignment').ch;
  const e=await encodeAudio(out.ch,out.rate,pick.cfg);
  const delay=await measureEncodedDelay(e,out.ch,out.rate);

@@ -58,6 +58,9 @@ details.sec{margin-top:16px}details.sec>summary{cursor:pointer;color:var(--mut);
 .lic p{margin:6px 0 0;color:var(--mut);font-size:14px}.lic .meta{font-size:13px}
 .lictext summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--ac);padding:6px 0}
 .lictext pre{white-space:pre-wrap;background:var(--soft);padding:14px;border-radius:12px;font:12px/1.55 ui-monospace,Consolas,monospace;margin:6px 0 0}
+.player{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:18px}
+.player input[type=range]{flex:1;min-width:140px}#btime{color:var(--mut);font-size:14px;font-variant-numeric:tabular-nums}
+#bmix{width:100%}.mixlbl{display:grid;grid-template-columns:1fr 1fr 1fr;color:var(--mut);font-size:13px;margin-top:4px;line-height:1.3}.mixlbl span:nth-child(2){text-align:center}.mixlbl span:first-child{text-align:left}.mixlbl span:last-child{text-align:right}
 footer{margin-top:28px;color:var(--mut);font-size:13px;text-align:center}
 </style></head><body>
 <div class="wrap">
@@ -77,7 +80,7 @@ footer{margin-top:28px;color:var(--mut);font-size:13px;text-align:center}
 <select id="crisp"><option value="off" selected>Off</option><option value="light">Light - fine grain, extra crisp</option><option value="heavy">Heavy - coarse film grain</option></select>
 <p class="help">Light adds a fine-grain detail boost so edges look extra crisp. Heavy gives a visible, filmic grain with a soft, cinematic look.</p></div></section>
 <section class="card" id="apanel"><h2><span class="n">4</span>Sound</h2>
-<div class="field"><div class="seg" id="seg-amode"><button type="button" data-v="off">Off</button><button type="button" data-v="transparent">Natural</button><button type="button" data-v="heavy" class="on">Boosted</button></div><p class="help" id="ahelp"></p></div>
+<div class="field"><div class="seg" id="seg-amode"><button type="button" data-v="off">Off</button><button type="button" data-v="heavy" class="on">Boosted</button></div><p class="help" id="ahelp"></p></div>
 <p class="help" id="mp4audiohelp">In a video, processed sound is re-encoded with the same method as the original ChromaWave (lossless-leaning high-bitrate codec, aligned to the WAV result). With Sound set to Off, the original audio track is copied unchanged.</p>
 <div class="field" id="audioexport" role="group" aria-label="Audio format settings" aria-describedby="audioexporthelp">
 <div class="row">
@@ -92,6 +95,14 @@ footer{margin-top:28px;color:var(--mut);font-size:13px;text-align:center}
 <div class="actions"><button class="main" id="go" disabled>Start</button><button class="ghost" id="stop" disabled>Cancel</button><span id="stat">Choose a file to begin.</span></div>
 <div id="bar"><div id="fill"></div></div><div id="res"></div>
 </section>
+<section class="card hide" id="blendcard"><h2>Set the depth</h2>
+<p class="help" style="margin:0 0 14px">The original always stays at 100%. The processed sound is phase-flipped and blended in at the depth you choose. A real-time match EQ keeps the tonal balance of the original, and the loudness match and final mask are applied live, so the preview sounds the same as the export. Press GO! when you like it.</p>
+<div class="player"><button class="ghost" id="bpl" type="button">&#9654; Play</button><input id="bseek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="btime">0:00 / 0:00</span></div>
+<div class="field"><label class="lbl" for="bmix">Depth</label>
+<input id="bmix" type="range" min="0" max="100" step="1" value="50" aria-label="Depth">
+<div class="mixlbl"><span>0% &middot; no effect<br>less depth</span><span>100% &middot; maximum<br>more depth</span></div>
+<p class="help" id="bread"></p></div>
+<div class="actions"><button class="main" id="bgo" type="button">GO!</button></div></section>
 </div>
 <div hidden id="fixed"><canvas id="pv" width="640" height="360"></canvas><pre id="log"></pre>
  <select id="reuse"><option value="-9" selected>-9</option><option value="0">0</option></select>
@@ -709,6 +720,7 @@ async function enhanceWav(buf,am,opts={}){
  const reference=ref.sampleRate===processed.sampleRate?ref.channels:enhResample(ref.channels,ref.sampleRate,processed.sampleRate);
  const aligned=syncAlign(reference,processed.channels,processed.sampleRate,'Sound alignment');
  const bits=new DataView(raw).getUint16(34,true);
+ if(opts.parts)return {wet:aligned.ch,dry:syncFit(reference,aligned.ch[0].length),rate:processed.sampleRate,bits};
  const fin=opts.finalMask===false?aligned.ch:await finalMaskPass(matchMidSideLoudness(aligned.ch,reference,processed.sampleRate),processed.sampleRate,bits,am);
  return makeWav(fin,processed.sampleRate,bits)}
 
@@ -754,6 +766,188 @@ async function finalMaskPass(ch,rate,bits,am){
  const pw=parseWav(await blob.arrayBuffer());
  if(!pw)throw Error('Cannot read WAV after final masking');
  return syncAlign(ch,pw.channels,rate,'Final mask alignment').ch}
+
+
+// ---------- Dry/wet blend, final loudness match and final mask, rendered in 65536-frame chunks ----------
+// The preview player and the export both call exactly the same render function, so what you hear is what you get.
+// Per chunk: blend(original, processed) -> mid/side loudness follows the original (hard clip at +/-1.0, no overall
+// trim) -> final mask (same maths as processWav, same chunk grid) -> stored-sample quantisation.
+function maskChunkFloats(floats,channels,frameIdx,totalFrames,prof){
+ const n=floats.length,frames=n/channels,profMax=prof.length>1?prof.length-1:0;
+ const profChunk=new Float64Array(n);let mi=0;
+ for(let f=0;f<frames;f++){
+  const rel=totalFrames>0?(frameIdx+f)/totalFrames:0,idx=rel*profMax;
+  let i1=Math.floor(idx),i2=Math.ceil(idx);const lerp=idx-i1;
+  i1=Math.max(0,Math.min(profMax,i1));i2=Math.max(0,Math.min(profMax,i2));
+  const mv=prof[i1]*(1-lerp)+prof[i2]*lerp;
+  for(let c=0;c<channels;c++)profChunk[mi++]=mv}
+ const smoothed=new Float64Array(n);let s=0;
+ for(let i=0;i<n;i++){s+=profChunk[i];if(i>=SMOOTH_WIN)s-=profChunk[Math.trunc(i-SMOOTH_WIN)];smoothed[i]=s/Math.min(i+1,SMOOTH_WIN)}
+ const profed=new Float64Array(n);
+ for(let i=0;i<n;i++)profed[i]=floats[i]*Math.min(Math.max(0.0,smoothed[i]),ATTENUATION);
+ return applyMatchEqStereo(floats,profed,channels)}
+
+
+// Real-time match EQ: short-time spectrum matching on a fixed global frame grid (Hann, 75% overlap). In every frame the
+// smoothed (about 1/3 octave) spectrum of the output is pushed to the smoothed spectrum of the original in the same
+// frame, so the tonal balance of the output always follows the original. The grid is anchored at sample 0, so any
+// chunk gets exactly the same result as a whole-file run.
+const _eqTw={};
+function eqFft(re,im,inv){
+ const n=re.length;let t=_eqTw[n];
+ if(!t){const rev=new Uint32Array(n);for(let i=1,j=0;i<n;i++){let b=n>>1;for(;j&b;b>>=1)j^=b;j^=b;rev[i]=j}
+  const cs=new Float64Array(n/2),sn=new Float64Array(n/2);for(let k=0;k<n/2;k++){cs[k]=Math.cos(2*Math.PI*k/n);sn[k]=Math.sin(2*Math.PI*k/n)}
+  t=_eqTw[n]={rev,cs,sn}}
+ const {rev,cs,sn}=t;
+ for(let i=1;i<n;i++){const j=rev[i];if(i<j){let x=re[i];re[i]=re[j];re[j]=x;x=im[i];im[i]=im[j];im[j]=x}}
+ const sg=inv?1:-1;
+ for(let len=2;len<=n;len<<=1){const half=len>>1,step=n/len;
+  for(let i=0;i<n;i+=len)for(let k=0,tw=0;k<half;k++,tw+=step){
+   const wr=cs[tw],wi=sg*sn[tw],a=i+k,b=a+half,xr=re[b]*wr-im[b]*wi,xi=re[b]*wi+im[b]*wr;
+   re[b]=re[a]-xr;im[b]=im[a]-xi;re[a]+=xr;im[a]+=xi}}
+ if(inv)for(let i=0;i<n;i++){re[i]/=n;im[i]/=n}}
+function matchEqSpan(y,o,base,N){
+ const m=y.length,H=N>>2,half=N>>1,out=new Float32Array(m),acc=new Float64Array(m);
+ const win=new Float64Array(N);for(let j=0;j<N;j++)win[j]=0.5-0.5*Math.cos(2*Math.PI*j/N);
+ const yr=new Float64Array(N),yi=new Float64Array(N),or=new Float64Array(N),oi=new Float64Array(N);
+ const py=new Float64Array(half+2),po=new Float64Array(half+2);
+ const f0=Math.floor((base-N)/H)+1,f1=Math.floor((base+m-1)/H);
+ for(let f=f0;f<=f1;f++){
+  const st=f*H,off=st-base;
+  for(let j=0;j<N;j++){const g=off+j,w=win[j],inr=g>=0&&g<m;yr[j]=(inr?y[g]:0)*w;yi[j]=0;or[j]=(inr?o[g]:0)*w;oi[j]=0}
+  eqFft(yr,yi,false);eqFft(or,oi,false);
+  py[0]=po[0]=0;for(let k=0;k<=half;k++){py[k+1]=py[k]+yr[k]*yr[k]+yi[k]*yi[k];po[k+1]=po[k]+or[k]*or[k]+oi[k]*oi[k]}
+  for(let k=0;k<=half;k++){
+   const hw=Math.max(2,Math.round(k*0.116)),a=Math.max(0,k-hw),b=Math.min(half,k+hw)+1;
+   let g=Math.sqrt(((po[b]-po[a])+1e-12)/((py[b]-py[a])+1e-12));g=g<1e-3?1e-3:g>1e3?1e3:g;
+   yr[k]*=g;yi[k]*=g;if(k>0&&k<half){yr[N-k]*=g;yi[N-k]*=g}}
+  eqFft(yr,yi,true);
+  for(let j=0;j<N;j++){const g=off+j;if(g>=0&&g<m)acc[g]+=yr[j]*win[j]}}
+ for(let i=0;i<m;i++)out[i]=acc[i]/1.5;
+ return out}
+
+// Depth control: output = original (always 100%) + the processed audio phase-flipped at "depth"
+// (0% = nothing added, 100% = 0 dB). The result then goes through the real-time match EQ (tonal balance of the
+// original), the mid/side loudness match (hard clip at +/-1.0, no overall trim) and the final mask.
+function makeBlendEngine(dry,wet,rate,bits,am){
+ const nc=wet.length,n=wet[0].length,CH=CHUNK_FRAMES,nChunks=Math.max(1,Math.ceil(n/CH));
+ const B=Math.max(64,Math.round(rate*0.02)),MARGIN=6,NF=rate>=96000?8192:4096;
+ const prof=am&&am.prof?amProfile():null;
+ const isInt=bits===16||bits===24,maxVal=bits===16?32767:8388607,outDiv=bits===16?32768:8388608;
+ const clampMax=isInt?HEADROOM:1.0;
+ const cl=x=>x>1?1:x<-1?-1:x;
+ // Polarity reference: find which way the processed audio is in phase with the original on each channel; depth
+ // subtracts that in-phase signal, i.e. adds the processed audio phase-flipped.
+ const sg=wet.map((x,c)=>{let d=0;const y=dry[c];for(let i=0;i<n;i++)d+=x[i]*y[i];return d<0?-1:1});
+ if(sg.some(v=>v<0))log('Phase check: the processed audio was inverted against the original on some channels; polarity corrected before applying the flip.');
+ let w=0;const cache=new Map();
+ function renderSync(k){
+  const s=k*CH,e=Math.min(n,s+CH),len=e-s,d=w;
+  const out=Array.from({length:nc},()=>new Float32Array(len));
+  const lo=nc<=2?Math.max(0,Math.floor(s/B)-MARGIN)*B:s,hi=nc<=2?Math.min(n,(Math.ceil(e/B)+MARGIN)*B):e,m=hi-lo;
+  // 1) depth blend + match EQ, over a span with enough context for chunk-independent results
+  const eq=[];
+  for(let c=0;c<nc;c++){
+   if(d>0){
+    const ilo=Math.max(0,lo-NF),ihi=Math.min(n,hi+NF),y=new Float32Array(ihi-ilo),dc=dry[c],wc=wet[c],q=d*sg[c];
+    for(let i=0;i<y.length;i++){const g=ilo+i;y[i]=dc[g]-q*wc[g]}
+    eq.push(matchEqSpan(y,dc.subarray(ilo,ihi),ilo,NF).subarray(lo-ilo,hi-ilo))}
+   else eq.push(dry[c].subarray(lo,hi))}
+  // 2) mid/side loudness follows the original
+  if(nc<=2){
+   const bM=new Float32Array(m),bS=new Float32Array(m),rM=new Float32Array(m),rS=new Float32Array(m);
+   for(let i=0;i<m;i++){const g=lo+i;
+    if(nc===1){rM[i]=dry[0][g];bM[i]=eq[0][i]}
+    else{const dl=dry[0][g],dr=dry[1][g];rM[i]=(dl+dr)/2;rS[i]=(dl-dr)/2;bM[i]=(eq[0][i]+eq[1][i])/2;bS[i]=(eq[0][i]-eq[1][i])/2}}
+   if(d>0){matchLoudnessEnvelope(bM,rM,B);if(nc===2)matchLoudnessEnvelope(bS,rS,B)}
+   for(let i=0;i<len;i++){const j=s-lo+i;
+    if(nc===1)out[0][i]=cl(bM[j]);else{out[0][i]=cl(bM[j]+bS[j]);out[1][i]=cl(bM[j]-bS[j])}}
+  }else{
+   for(let c=0;c<nc;c++)for(let i=0;i<len;i++)out[c][i]=cl(eq[c][i])}
+  // 3) final mask
+  if(prof){
+   const il=new Float64Array(len*nc);
+   for(let i=0;i<len;i++)for(let c=0;c<nc;c++){const x=out[c][i];il[i*nc+c]=isInt?Math.round(x*maxVal)/maxVal:Math.fround(x)}
+   const pr=maskChunkFloats(il,nc,s,n,prof);
+   for(let i=0;i<len;i++)for(let c=0;c<nc;c++){
+    const v=Math.max(-clampMax,Math.min(clampMax,pr[i*nc+c]));
+    if(!isInt)out[c][i]=Math.fround(v);
+    else{const q=Math.max(-(outDiv),Math.min(outDiv-1,phpRound(v*maxVal/HEADROOM)));out[c][i]=q/outDiv}}
+  }else if(isInt){
+   for(let c=0;c<nc;c++)for(let i=0;i<len;i++)out[c][i]=Math.round(out[c][i]*maxVal)/maxVal}
+  return {s,len,ch:out}}
+ return {n,nc,rate,CH,nChunks,renderSync,
+  get w(){return w},
+  setW(v){if(v!==w){w=v;cache.clear()}},
+  async render(k){
+   await new Promise(r=>setTimeout(r,0));
+   if(cache.has(k))return cache.get(k);
+   const c=renderSync(k);cache.set(k,c);if(cache.size>8)cache.delete(cache.keys().next().value);return c},
+  async renderAll(progress){
+   const out=Array.from({length:nc},()=>new Float32Array(n));
+   for(let k=0;k<nChunks;k++){
+    if(cancel)throw Error('cancelled');
+    const c=renderSync(k);for(let ch=0;ch<nc;ch++)out[ch].set(c.ch[ch],c.s);
+    progress((k+1)/nChunks);await new Promise(r=>setTimeout(r,0))}
+   return out}}}
+
+function makePreviewPlayer(eng,onEnd){
+ const rate=eng.rate,n=eng.n,CH=eng.CH;
+ let ctx=null,gen=0,playing=false,pos=0,nodes=[],segs=[];
+ const stopNodes=()=>{for(const x of nodes){x.onended=null;try{x.stop()}catch{}}nodes=[];segs=[]};
+ const getPos=()=>{if(!playing||!ctx)return pos;const now=ctx.currentTime;let sg=null;for(const q of segs)if(q.t<=now)sg=q;
+  return sg?Math.min(n,sg.f+(now-sg.t)*rate):pos};
+ async function start(f){
+  stopNodes();const g=++gen;pos=Math.max(0,Math.min(n-1,Math.floor(f)));playing=true;
+  if(!ctx)ctx=new (window.AudioContext||window.webkitAudioContext)();
+  try{await ctx.resume()}catch{}
+  let k=Math.floor(pos/CH),off=pos-k*CH,t=0,first=true;
+  while(g===gen&&k<eng.nChunks){
+   const c=await eng.render(k);if(g!==gen)return;
+   const buf=ctx.createBuffer(c.ch.length,c.len,rate);
+   c.ch.forEach((x,i)=>buf.copyToChannel(x,i));
+   const src=ctx.createBufferSource();src.buffer=buf;src.connect(ctx.destination);
+   const when=first?ctx.currentTime+0.03:Math.max(t,ctx.currentTime+0.01);
+   src.start(when,off/rate);nodes.push(src);segs.push({t:when,f:k*CH+off});
+   t=when+(c.len-off)/rate;off=0;first=false;k++;
+   if(k>=eng.nChunks)src.onended=()=>{if(g===gen){playing=false;pos=0;stopNodes();onEnd()}};
+   while(g===gen&&k<eng.nChunks&&t-ctx.currentTime>1.2)await new Promise(r=>setTimeout(r,80))}}
+ return {start,getPos,get playing(){return playing},
+  pause(){pos=getPos();playing=false;gen++;stopNodes()},
+  seek(f){if(playing)start(f);else pos=Math.max(0,Math.min(n-1,Math.floor(f)))},
+  destroy(){gen++;playing=false;stopNodes();if(ctx){try{ctx.close()}catch{}ctx=null}}}}
+
+// Shows the preview player with the depth slider, waits for GO!, then renders the final audio.
+async function chooseBlend(dry,wet,rate,bits,am){
+ const eng=makeBlendEngine(dry,wet,rate,bits,am);
+ const card=$('blendcard'),mix=$('bmix'),pl=$('bpl'),seek=$('bseek'),tm=$('btime'),rd=$('bread'),go=$('bgo');
+ const total=eng.n/rate,fmt=s=>{s=Math.max(0,Math.floor(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};
+ const tOf=v=>v*0.89/100;
+ // 0% = original only (least depth). 100% = the maximum: original at 100% plus the processed audio phase-flipped at 0 dB.
+ const upd=()=>{const v=+mix.value;rd.innerHTML='<b>'+v+'%</b> depth'};
+ let dragging=false,deb=null,timer=null,closed=false;
+ const player=makePreviewPlayer(eng,()=>{pl.textContent='▶ Play';draw()});
+ function draw(){const p=player.getPos();if(!dragging)seek.value=Math.round(p/eng.n*1000);tm.textContent=fmt(p/rate)+' / '+fmt(total)}
+ mix.disabled=seek.disabled=pl.disabled=go.disabled=false;const v0=50;mix.value=v0;seek.value=0;pl.textContent='▶ Play';
+ eng.setW(tOf(v0));upd();draw();
+ card.classList.remove('hide');card.scrollIntoView({behavior:'smooth',block:'nearest'});
+ stat('Preview your mix with the slider, then press GO!');$('fill').style.width='0%';
+ timer=setInterval(draw,100);
+ const cleanup=()=>{if(closed)return;closed=true;clearInterval(timer);clearTimeout(deb);player.destroy();card.classList.add('hide');abortAudio=null;
+  mix.oninput=pl.onclick=go.onclick=seek.oninput=seek.onchange=null};
+ pl.onclick=()=>{if(player.playing){player.pause();pl.textContent='▶ Play'}else{player.start(player.getPos());pl.textContent='❚❚ Pause'}};
+ seek.oninput=()=>{dragging=true;tm.textContent=fmt(+seek.value/1000*total)+' / '+fmt(total)};
+ seek.onchange=()=>{dragging=false;player.seek(+seek.value/1000*eng.n)};
+ mix.oninput=()=>{upd();eng.setW(tOf(+mix.value));clearTimeout(deb);deb=setTimeout(()=>{if(player.playing)player.start(player.getPos())},60)};
+ return await new Promise((resolve,reject)=>{
+  abortAudio=()=>{cleanup();reject(Error('cancelled'))};
+  go.onclick=async()=>{
+   const v=+mix.value;go.disabled=mix.disabled=seek.disabled=pl.disabled=true;player.pause();clearInterval(timer);
+   log(`Depth chosen: ${v}%.`);
+   try{
+    const ch=await eng.renderAll(p=>{$('fill').style.width=(p*100).toFixed(1)+'%';stat('Finalizing your mix'+(am&&am.prof?' and applying the final mask':'')+'... '+Math.round(p*100)+'%')});
+    cleanup();resolve(ch)}
+   catch(e){cleanup();reject(e)}}})}
 
 function enhRms(chs){let s=0,n=0;for(const d of chs){for(let i=0;i<d.length;i++)s+=d[i]*d[i];n+=d.length}return Math.sqrt(s/(n||1))||1}
 function enhResample(chs,inRate,outRate){
@@ -1166,16 +1360,16 @@ async function buildEnhancedAudio(mp,info,a,base){
  if(wRate!==src.sampleRate)log(`Converting audio to ${wRate} Hz before processing.`);
  log(`Processing format: ${wRate} Hz, ${wBits===32?'32-bit float':wBits+'-bit PCM'}.`);
  const wIn=wRate===src.sampleRate?src.channels:await resampleAudioOnly(src.channels,src.sampleRate,wRate);
- const wavOut=await enhanceWav(makeWav(wIn,wRate,wBits),AM,{finalMask:false}),pw=parseWav(wavOut);
- let out={ch:pw.channels,rate:pw.sampleRate};
+ const parts=await enhanceWav(makeWav(wIn,wRate,wBits),AM,{parts:true});
+ let out={ch:parts.wet,rate:parts.rate};
  const pick=await pickAudioEnc(nc,out.rate);
  if(!pick)throw Error('this browser has no audio encoder for '+nc+' channel(s)');
  if(pick.rate!==out.rate){log(`Note: ${out.rate} Hz cannot be stored in ${pick.key.toUpperCase()} here, so the audio is resampled to ${pick.rate} Hz as a last step.`);
   out={ch:enhResample(out.ch,out.rate,pick.rate),rate:pick.rate}}
  log(`Audio is re-encoded as ${pick.key.toUpperCase()} at ${pick.rate} Hz (high bitrate to stay close to the WAV result).`);
- stat('Encoding audio...');
  const reference=src.sampleRate===out.rate?src.channels:enhResample(src.channels,src.sampleRate,out.rate);
- out.ch=await finalMaskPass(AM&&AM.prof?matchMidSideLoudness(out.ch,reference,out.rate):out.ch,out.rate,wBits,AM);
+ out.ch=await chooseBlend(syncFit(reference,out.ch[0].length),out.ch,out.rate,parts.bits,AM);
+ stat('Encoding audio...');
  out.ch=syncAlign(reference,out.ch,out.rate,'Final-rate audio alignment').ch;
  const e=await encodeAudio(out.ch,out.rate,pick.cfg);
  const delay=await measureEncodedDelay(e,out.ch,out.rate);
@@ -1260,12 +1454,13 @@ async function runAudio(){
   wavIn=makeWav(wch,wRate,wBits);inInfo=`decoded to WAV at ${wRate} Hz, ${wBits===32?'32-bit float':wBits+'-bit PCM'}`}
  log(`Audio mode: ${amode}, input ${inInfo}.`);
  let wav;
- try{wav=$('aenh').checked?await enhanceWav(wavIn,AM):wavIn}
+ const blendWav=async buf=>{const p=await enhanceWav(buf,AM,{parts:true});return makeWav(await chooseBlend(p.dry,p.wet,p.rate,p.bits,AM),p.rate,p.bits)};
+ try{wav=$('aenh').checked?await blendWav(wavIn):wavIn}
  catch(e){
   if(e&&e.message==='cancelled')throw e;
   if(src)throw e;
   log('Could not read this WAV directly ('+(e.message||e)+'); converting it first.');
-  src=await loadAudio(file);wavIn=makeWav(src.channels,src.sampleRate,BD||32);wav=await enhanceWav(wavIn,AM)}
+  src=await loadAudio(file);wavIn=makeWav(src.channels,src.sampleRate,BD||32);wav=await blendWav(wavIn)}
  let rateOut=0,outBits=0;
  {const hd=new DataView(wav);rateOut=hd.getUint32(24,true);outBits=hd.getUint16(34,true)}
  stat('Writing WAV...');

@@ -88,7 +88,7 @@ footer{margin-top:28px;color:var(--mut);font-size:13px;text-align:center}
 <div id="bar"><div id="fill"></div></div><div id="res"></div>
 </section>
 <section class="card hide" id="blendcard"><h2>Set the depth</h2>
-<p class="help" style="margin:0 0 14px">Your sound has already been through one full processing pass; that result is the original here and always stays at 100%. The processed sound is phase-flipped and blended in at the depth you choose. A real-time match EQ keeps the tonal balance of the original, and the loudness match, the SPECIAL stage (run oversampled in 32-bit float, each channel kept at its original level) and the final mask are applied live, so the preview sounds the same as the export. Press GO! when you like it.</p>
+<p class="help" style="margin:0 0 14px">Your sound has already been through one full processing pass; that result is the original here and always stays at 100%. The processed sound is phase-flipped and blended in at the depth you choose. A real-time match EQ keeps the tonal balance of the original, and the loudness match, the SPECIAL stage (run oversampled in 32-bit float, each channel kept at its original level) and the final mask are applied live. The result of that is then put through one more layer of the same depth processing (the reference version, without the SPECIAL stage), controlled by this same Depth slider, and that is what you hear and what is exported. Press GO! when you like it.</p>
 <div class="player"><button class="ghost" id="bpl" type="button">&#9654; Play</button><input id="bseek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="btime">0:00 / 0:00</span></div>
 <div class="field"><label class="lbl" for="bmix">Depth</label>
 <input id="bmix" type="range" min="0" max="100" step="1" value="50" aria-label="Depth">
@@ -278,6 +278,7 @@ function phpRound(x){ return x >= 0 ? Math.floor(x + 0.5) : Math.ceil(x - 0.5); 
 
 const _fp2={};
 function fftPow2(re, im, inverse){
+  eqFft(re, im, !!inverse); return;
   const n = re.length;
   for (let i = 1, j = 0; i < n; i++){
     let bit = n >> 1;
@@ -803,31 +804,42 @@ const _eqTw={};
 function eqFft(re,im,inv){
  const n=re.length;let t=_eqTw[n];
  if(!t){const rev=new Uint32Array(n);for(let i=1,j=0;i<n;i++){let b=n>>1;for(;j&b;b>>=1)j^=b;j^=b;rev[i]=j}
-  const cs=new Float64Array(n/2),sn=new Float64Array(n/2);for(let k=0;k<n/2;k++){cs[k]=Math.cos(2*Math.PI*k/n);sn[k]=Math.sin(2*Math.PI*k/n)}
+  // contiguous per-stage twiddles: the stage with half-length h uses entries h..2h-1
+  const cs=new Float64Array(n),sn=new Float64Array(n);
+  for(let h=1;h<n;h<<=1)for(let k=0;k<h;k++){cs[h+k]=Math.cos(Math.PI*k/h);sn[h+k]=Math.sin(Math.PI*k/h)}
   t=_eqTw[n]={rev,cs,sn}}
  const {rev,cs,sn}=t;
  for(let i=1;i<n;i++){const j=rev[i];if(i<j){let x=re[i];re[i]=re[j];re[j]=x;x=im[i];im[i]=im[j];im[j]=x}}
  const sg=inv?1:-1;
- for(let len=2;len<=n;len<<=1){const half=len>>1,step=n/len;
-  for(let i=0;i<n;i+=len)for(let k=0,tw=0;k<half;k++,tw+=step){
-   const wr=cs[tw],wi=sg*sn[tw],a=i+k,b=a+half,xr=re[b]*wr-im[b]*wi,xi=re[b]*wi+im[b]*wr;
-   re[b]=re[a]-xr;im[b]=im[a]-xi;re[a]+=xr;im[a]+=xi}}
- if(inv)for(let i=0;i<n;i++){re[i]/=n;im[i]/=n}}
+ for(let i=0;i<n;i+=2){const xr=re[i+1],xi=im[i+1];re[i+1]=re[i]-xr;im[i+1]=im[i]-xi;re[i]+=xr;im[i]+=xi}
+ for(let half=2;half<n;half<<=1){const len=half<<1;
+  for(let i=0;i<n;i+=len){
+   for(let k=0;k<half;k++){
+    const wr=cs[half+k],wi=sg*sn[half+k],a=i+k,b=a+half,br=re[b],bi=im[b],xr=br*wr-bi*wi,xi=br*wi+bi*wr,ar=re[a],ai=im[a];
+    re[b]=ar-xr;im[b]=ai-xi;re[a]=ar+xr;im[a]=ai+xi}}}
+ if(inv){const r=1/n;for(let i=0;i<n;i++){re[i]*=r;im[i]*=r}}}
+const _eqWin={};
+// y and o are two real signals: they share one complex FFT (y in the real part, o in the imaginary part) and are separated
+// by symmetry afterwards, so each frame costs one forward and one inverse FFT instead of three.
 function matchEqSpan(y,o,base,N){
  const m=y.length,H=N>>2,half=N>>1,out=new Float32Array(m),acc=new Float64Array(m);
- const win=new Float64Array(N);for(let j=0;j<N;j++)win[j]=0.5-0.5*Math.cos(2*Math.PI*j/N);
- const yr=new Float64Array(N),yi=new Float64Array(N),or=new Float64Array(N),oi=new Float64Array(N);
- const py=new Float64Array(half+2),po=new Float64Array(half+2);
+ let win=_eqWin[N];if(!win){win=_eqWin[N]=new Float64Array(N);for(let j=0;j<N;j++)win[j]=0.5-0.5*Math.cos(2*Math.PI*j/N)}
+ const zr=new Float64Array(N),zi=new Float64Array(N),yr=new Float64Array(N),yi=new Float64Array(N);
+ const py=new Float64Array(half+2),po=new Float64Array(half+2),Yr=new Float64Array(half+1),Yi=new Float64Array(half+1);
  const f0=Math.floor((base-N)/H)+1,f1=Math.floor((base+m-1)/H);
  for(let f=f0;f<=f1;f++){
   const st=f*H,off=st-base;
-  for(let j=0;j<N;j++){const g=off+j,w=win[j],inr=g>=0&&g<m;yr[j]=(inr?y[g]:0)*w;yi[j]=0;or[j]=(inr?o[g]:0)*w;oi[j]=0}
-  eqFft(yr,yi,false);eqFft(or,oi,false);
-  py[0]=po[0]=0;for(let k=0;k<=half;k++){py[k+1]=py[k]+yr[k]*yr[k]+yi[k]*yi[k];po[k+1]=po[k]+or[k]*or[k]+oi[k]*oi[k]}
+  for(let j=0;j<N;j++){const g=off+j,w=win[j],inr=g>=0&&g<m;zr[j]=inr?y[g]*w:0;zi[j]=inr?o[g]*w:0}
+  eqFft(zr,zi,false);
+  py[0]=po[0]=0;
+  for(let k=0;k<=half;k++){const nk=k===0?0:N-k,a=zr[k],b=zi[k],c=zr[nk],d=zi[nk];
+   const yR=(a+c)*0.5,yI=(b-d)*0.5,oR=(b+d)*0.5,oI=-(a-c)*0.5;
+   Yr[k]=yR;Yi[k]=yI;py[k+1]=py[k]+yR*yR+yI*yI;po[k+1]=po[k]+oR*oR+oI*oI}
   for(let k=0;k<=half;k++){
    const hw=Math.max(2,Math.round(k*0.116)),a=Math.max(0,k-hw),b=Math.min(half,k+hw)+1;
    let g=Math.sqrt(((po[b]-po[a])+1e-12)/((py[b]-py[a])+1e-12));g=g<1e-3?1e-3:g>1e3?1e3:g;
-   yr[k]*=g;yi[k]*=g;if(k>0&&k<half){yr[N-k]*=g;yi[N-k]*=g}}
+   const r=Yr[k]*g,i=Yi[k]*g;yr[k]=r;yi[k]=i;if(k>0&&k<half){yr[N-k]=r;yi[N-k]=-i}}
+  yi[0]=0;yi[half]=0;
   eqFft(yr,yi,true);
   for(let j=0;j<N;j++){const g=off+j;if(g>=0&&g<m)acc[g]+=yr[j]*win[j]}}
  for(let i=0;i<m;i++)out[i]=acc[i]/1.5;
@@ -940,31 +952,33 @@ function specialRender(span,lo,s,len,dry,nTot,rate,prof,B,follow){
 // Depth control: output = original (always 100%) + the processed audio phase-flipped at "depth"
 // (0% = nothing added, 100% = 0 dB). The result then goes through the real-time match EQ (tonal balance of the
 // original), the mid/side loudness match (hard clip at +/-1.0, no overall trim) and the final mask.
-function makeBlendEngine(dry,wet,rate,bits,am){
+function makeBlendEngine(dry,wet,rate,bits,am,opts={}){
  const nc=wet.length,n=wet[0].length,B=Math.max(64,Math.round(rate*0.02)),Bb=2*B,
   SPX=Bb*Math.max(1,Math.min(3,Math.floor(16384/Bb))),
-  CH=(nc<=2&&SPECIAL_ENABLED&&am&&am.prof)?Math.max(4096,65536-2*SPX-Bb):CHUNK_FRAMES,nChunks=Math.max(1,Math.ceil(n/CH));
+  CH=(nc<=2&&SPECIAL_ENABLED&&!opts.noSpecial&&am&&am.prof)?Math.max(4096,65536-2*SPX-Bb):CHUNK_FRAMES,nChunks=Math.max(1,Math.ceil(n/CH));
  const MARGIN=10,NF=rate>=96000?8192:4096;
  const prof=am&&am.prof?amProfile():null;
- const spOn=!!(prof&&SPECIAL_ENABLED&&nc<=2);
+ const spOn=!!(prof&&SPECIAL_ENABLED&&nc<=2&&!opts.noSpecial);
  if(spOn)log(`Special stage before the final mask: audiomaskSPECIAL algorithm at ${rate*spFactor(rate)} Hz, 32-bit float`+(SPECIAL_RESTORE?', each channel returned to its original level.':'.'));
  const isInt=bits===8||bits===16||bits===24,maxVal=Math.pow(2,(isInt?bits:24)-1)-1,outDiv=maxVal+1;
  const clampMax=isInt?HEADROOM:1.0;
  const cl=x=>x>1?1:x<-1?-1:x;
  // Polarity reference: find which way the processed audio is in phase with the original on each channel; depth
  // subtracts that in-phase signal, i.e. adds the processed audio phase-flipped.
- const sg=wet.map((x,c)=>{let d=0;const y=dry[c];for(let i=0;i<n;i++)d+=x[i]*y[i];return d<0?-1:1});
- if(sg.some(v=>v<0))log('Phase check: the processed audio was inverted against the original on some channels; polarity corrected before applying the flip.');
+ const sg=opts.sg?null:wet.map((x,c)=>{let d=0;const y=dry[c];for(let i=0;i<n;i++)d+=x[i]*y[i];return d<0?-1:1});
+ const SG=()=>opts.sg?opts.sg():sg;
+ if(sg&&sg.some(v=>v<0))log('Phase check: the processed audio was inverted against the original on some channels; polarity corrected before applying the flip.');
  let w=0;const cache=new Map();
  function renderSync(k){
   const s=k*CH,e=Math.min(n,s+CH),len=e-s,d=w;
   const out=Array.from({length:nc},()=>new Float32Array(len));
   const lo=nc<=2?Math.max(0,Math.floor(s/B)-MARGIN)*B:s,hi=nc<=2?Math.min(n,(Math.ceil(e/B)+MARGIN)*B):e,m=hi-lo;
+  if(opts.ensure)opts.ensure(Math.max(0,lo-NF),Math.min(n,hi+NF));
   // 1) depth blend + match EQ, over a span with enough context for chunk-independent results
   const eq=[];
   for(let c=0;c<nc;c++){
    if(d>0){
-    const ilo=Math.max(0,lo-NF),ihi=Math.min(n,hi+NF),y=new Float32Array(ihi-ilo),dc=dry[c],wc=wet[c],q=d*sg[c];
+    const ilo=Math.max(0,lo-NF),ihi=Math.min(n,hi+NF),y=new Float32Array(ihi-ilo),dc=dry[c],wc=wet[c],q=d*SG()[c];
     for(let i=0;i<y.length;i++){const g=ilo+i;y[i]=dc[g]-q*wc[g]}
     eq.push(matchEqSpan(y,dc.subarray(ilo,ihi),ilo,NF).subarray(lo-ilo,hi-ilo))}
    else eq.push(dry[c].subarray(lo,hi))}
@@ -1050,16 +1064,20 @@ function makePreviewPlayer(eng,onEnd){
   const finish=()=>{if(g===gen){playing=false;pos=0;stopNodes();onEnd()}};
   if(worklet){
    const nd=node=new AudioWorkletNode(ctx,'cw-stream',{numberOfInputs:0,outputChannelCount:[nc]});
-   let heard=pos,sent=pos,started=false;
+   let heard=pos,sent=pos,started=false,rendered=0,spent=0;
    nd.port.onmessage=e=>{if(g!==gen)return;heard=pos=Math.min(n,e.data.pos);if(e.data.end)finish()};
    nd.connect(ctx.destination);
    while(g===gen&&k<eng.nChunks){
-    const c=await eng.render(k);if(g!==gen)return;
+    const t0=performance.now(),c=await eng.render(k);if(g!==gen)return;
+    const dt=(performance.now()-t0)/1000;if(dt>0.02){rendered+=c.len/rate;spent+=dt}
     const ch=c.ch.map(x=>x.slice(off));
     nd.port.postMessage({ch,f:c.s+off,last:k===eng.nChunks-1},ch.map(x=>x.buffer));
     sent=c.s+c.len;off=0;k++;
-    if(!started&&(sent-heard>=rate*2||k>=eng.nChunks)){started=true;nd.port.postMessage({play:true})}
-    while(g===gen&&started&&k<eng.nChunks&&sent-heard>rate*8)await new Promise(r=>setTimeout(r,80))}
+    // Adaptive start: if chunks render slower than real time, buffer enough up front that playback never runs dry.
+    const speed=spent>0?rendered/spent:2,remain=(n-heard)/rate,need=Math.min(45,remain*Math.max(0,1-speed/1.15));
+    const ahead=Math.min(60,8+need);
+    if(!started&&(sent-heard>=rate*Math.max(1.5,need)||k>=eng.nChunks)){started=true;nd.port.postMessage({play:true})}
+    while(g===gen&&started&&k<eng.nChunks&&sent-heard>rate*ahead)await new Promise(r=>setTimeout(r,80))}
   }else{
    // Fallback (no worklet, or the device refuses this sample rate): schedule buffers on whole sample frames.
    const sr=ctx.sampleRate;let t=0,first=true;
@@ -1078,9 +1096,60 @@ function makePreviewPlayer(eng,onEnd){
   seek(f){if(playing)start(f);else pos=Math.max(0,Math.min(n-1,Math.floor(f)))},
   destroy(){gen++;playing=false;stopNodes();if(ctx){try{ctx.close()}catch{}ctx=null}}}}
 
+
+// ---------- Two-stage depth ----------
+// Stage 1 is the engine above: exactly the real-time preview result. Stage 2 takes that result as its input and runs one
+// more layer of the indexReference.html depth processing on it (re-pan + profile + match EQ = the processed audio, phase-flipped
+// at the depth, match EQ, mid/side loudness match, final mask; no special stage). One depth value drives both stages.
+// Everything is rendered on demand in chunks, so preview and export hear the same samples.
+function makeTwoStageEngine(dry,wet,rate,bits,am){
+ const e1=makeBlendEngine(dry,wet,rate,bits,am);
+ const nc=e1.nc,n=e1.n,G=CHUNK_FRAMES,nG=Math.max(1,Math.ceil(n/G));
+ const Y=Array.from({length:nc},()=>new Float32Array(n)),W2=Array.from({length:nc},()=>new Float32Array(n));
+ const okY=new Uint8Array(e1.nChunks),okW=new Uint8Array(nG);
+ const prof=am&&am.prof?amProfile():null,repan=!!(am&&am.repan)&&nc===2;
+ const isInt=bits===8||bits===16||bits===24,maxVal=Math.pow(2,(isInt?bits:24)-1)-1,clampMax=isInt?HEADROOM:1.0;
+ let sg2=null;
+ function ensureY(lo,hi){
+  if(hi<=lo)return;
+  for(let k=Math.floor(lo/e1.CH);k<=Math.floor((hi-1)/e1.CH)&&k<e1.nChunks;k++)if(!okY[k]){
+   const c=e1.renderSync(k);for(let ch=0;ch<nc;ch++)Y[ch].set(c.ch[ch],c.s);okY[k]=1}}
+ // processed audio of stage 2 for one 65536-frame grid chunk (same maths and grid as processWav)
+ function ensureW(g){
+  if(okW[g])return;
+  const s=g*G,e=Math.min(n,s+G),len=e-s;ensureY(s,e);
+  let f=new Float64Array(len*nc);
+  for(let i=0;i<len;i++)for(let c=0;c<nc;c++)f[i*nc+c]=Y[c][s+i];
+  if(repan)f=repanProcess(f,nc,s);
+  const p=prof?maskChunkFloats(f,nc,s,n,prof):f;
+  for(let i=0;i<len;i++)for(let c=0;c<nc;c++){
+   const v=Math.max(-clampMax,Math.min(clampMax,p[i*nc+c]));
+   W2[c][s+i]=isInt?phpRound(v*maxVal/HEADROOM)/maxVal:Math.fround(v)}
+  okW[g]=1}
+ function ensure(lo,hi){
+  ensureY(lo,hi);
+  if(e2.w>0&&hi>lo)for(let g=Math.floor(lo/G);g<=Math.floor((hi-1)/G)&&g<nG;g++)ensureW(g)}
+ // polarity of the stage-2 processed audio against its input, from up to 8 chunks spread over the file
+ function SG(){
+  if(sg2)return sg2;
+  const d=new Float64Array(nc),cnt=Math.min(8,nG);
+  for(let j=0;j<cnt;j++){
+   const g=cnt===1?0:Math.round(j*(nG-1)/(cnt-1));ensureW(g);
+   const s=g*G,e=Math.min(n,s+G);
+   for(let c=0;c<nc;c++){const a=Y[c],b=W2[c];let t=0;for(let i=s;i<e;i++)t+=a[i]*b[i];d[c]+=t}}
+  sg2=Array.from(d,v=>v<0?-1:1);
+  if(sg2.some(v=>v<0))log('Phase check (stage 2): the processed audio was inverted against its input on some channels; polarity corrected before applying the flip.');
+  return sg2}
+ const e2=makeBlendEngine(Y,W2,rate,bits,am,{noSpecial:true,ensure,sg:SG});
+ log('Depth stage 2: one more layer of the reference depth processing, applied to the preview result (same depth control).');
+ return {n,nc,rate,CH:e2.CH,nChunks:e2.nChunks,renderSync:e2.renderSync,
+  get w(){return e2.w},
+  setW(v){if(v===e2.w)return;e1.setW(v);okY.fill(0);okW.fill(0);sg2=null;e2.setW(v)},
+  render:e2.render,renderAll:e2.renderAll}}
+
 // Shows the preview player with the depth slider, waits for GO!, then renders the final audio.
 async function chooseBlend(dry,wet,rate,bits,am){
- const eng=makeBlendEngine(dry,wet,rate,bits,am);
+ const eng=makeTwoStageEngine(dry,wet,rate,bits,am);
  const card=$('blendcard'),mix=$('bmix'),pl=$('bpl'),seek=$('bseek'),tm=$('btime'),rd=$('bread'),go=$('bgo');
  const total=eng.n/rate,fmt=s=>{s=Math.max(0,Math.floor(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};
  const tOf=v=>v*0.89/100;
@@ -1099,7 +1168,7 @@ async function chooseBlend(dry,wet,rate,bits,am){
  pl.onclick=()=>{if(player.playing){player.pause();pl.textContent='▶ Play'}else{player.start(player.getPos());pl.textContent='❚❚ Pause'}};
  seek.oninput=()=>{dragging=true;tm.textContent=fmt(+seek.value/1000*total)+' / '+fmt(total)};
  seek.onchange=()=>{dragging=false;player.seek(+seek.value/1000*eng.n)};
- mix.oninput=()=>{upd();eng.setW(tOf(+mix.value));clearTimeout(deb);deb=setTimeout(()=>{if(player.playing)player.start(player.getPos())},60)};
+ mix.oninput=()=>{upd();eng.setW(tOf(+mix.value));clearTimeout(deb);deb=setTimeout(()=>{if(player.playing)player.start(player.getPos())},150)};
  return await new Promise((resolve,reject)=>{
   abortAudio=()=>{cleanup();reject(Error('cancelled'))};
   go.onclick=async()=>{

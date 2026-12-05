@@ -88,7 +88,7 @@ footer{margin-top:28px;color:var(--mut);font-size:13px;text-align:center}
 <div id="bar"><div id="fill"></div></div><div id="res"></div>
 </section>
 <section class="card hide" id="blendcard"><h2>Set the depth</h2>
-<p class="help" style="margin:0 0 14px">Your sound has already been through one full processing pass; that result is the original here and always stays at 100%. The processed sound is phase-flipped and blended in at the depth you choose. A real-time match EQ keeps the tonal balance of the original, and the loudness match and final mask are applied live, so the preview sounds the same as the export. Press GO! when you like it.</p>
+<p class="help" style="margin:0 0 14px">Your sound has already been through one full processing pass; that result is the original here and always stays at 100%. The processed sound is phase-flipped and blended in at the depth you choose. A real-time match EQ keeps the tonal balance of the original, and the loudness match, the SPECIAL stage (run oversampled in 32-bit float, each channel kept at its original level) and the final mask are applied live, so the preview sounds the same as the export. Press GO! when you like it.</p>
 <div class="player"><button class="ghost" id="bpl" type="button">&#9654; Play</button><input id="bseek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="btime">0:00 / 0:00</span></div>
 <div class="field"><label class="lbl" for="bmix">Depth</label>
 <input id="bmix" type="range" min="0" max="100" step="1" value="50" aria-label="Depth">
@@ -276,6 +276,7 @@ const CHUNK_FRAMES = 65536, SMOOTH_WIN = 1e-133, HEADROOM = 0.98, ATTENUATION = 
 
 function phpRound(x){ return x >= 0 ? Math.floor(x + 0.5) : Math.ceil(x - 0.5); }
 
+const _fp2={};
 function fftPow2(re, im, inverse){
   const n = re.length;
   for (let i = 1, j = 0; i < n; i++){
@@ -286,8 +287,14 @@ function fftPow2(re, im, inverse){
   }
   for (let len = 2; len <= n; len <<= 1){
     const ang = (inverse ? 2 : -2) * Math.PI / len, half = len >> 1;
-    const wr = new Float64Array(half), wi = new Float64Array(half);
-    for (let k = 0; k < half; k++){ wr[k] = Math.cos(ang * k); wi[k] = Math.sin(ang * k); }
+    const ck = len * (inverse ? -1 : 1);
+    let tw = _fp2[ck];
+    if (!tw){
+      const wr0 = new Float64Array(half), wi0 = new Float64Array(half);
+      for (let k = 0; k < half; k++){ wr0[k] = Math.cos(ang * k); wi0[k] = Math.sin(ang * k); }
+      tw = _fp2[ck] = { wr: wr0, wi: wi0 };
+    }
+    const wr = tw.wr, wi = tw.wi;
     for (let i = 0; i < n; i += len){
       for (let k = 0; k < half; k++){
         const a = i + k, b = a + half;
@@ -826,13 +833,121 @@ function matchEqSpan(y,o,base,N){
  for(let i=0;i<m;i++)out[i]=acc[i]/1.5;
  return out}
 
+// ---------- Special stage: the audiomaskSPECIAL algorithm, run oversampled in 32-bit float ----------
+// Exactly the steps of audiomaskSPECIAL.py, per 65536-frame chunk: stereo re-panner (global-sample-parity mid/side swap,
+// 0.5 gain, joint RMS compensation, clamp), profile gain with the same smoothing, then the FFT match EQ (per-bin magnitude of
+// the re-panned signal, applied to the profiled signal, independently on L and R).
+// It runs at SPECIAL_MIN_RATE or higher (a power-of-two multiple of the file rate, 384 kHz+ for any rate up to 192 kHz) with
+// 32-bit float storage, then is rendered back down to the file rate, as the last step before the final mask.
+// Level fix: the re-panner mixes the channels and compensates their RMS jointly, so L and R came out at different levels than
+// the original. After the match EQ, each channel's own smoothed (about 1/3 octave) spectrum is set to that channel's spectrum
+// in the original, with real gains only, so the SPECIAL phase/sound is kept and every channel returns to its original level.
+const SPECIAL_ENABLED=true;
+const SPECIAL_MIN_RATE=384000;   // 0 = run at the file's own rate
+const SPECIAL_HALF=24;           // upsampler half-length in source samples
+const SPECIAL_RESTORE=true;      // per-channel level restore (the L/R fix)
+function spFactor(rate){let u=1;while(rate*u<SPECIAL_MIN_RATE)u*=2;return u}
+const _spH={};
+function spKernel(U){let k=_spH[U];if(k)return k;
+ const W=U*SPECIAL_HALF,h=new Float64Array(2*W+1),S=new Float64Array(U);
+ for(let q=-W;q<=W;q++){const x=q/U,sc=q===0?1:Math.sin(Math.PI*x)/(Math.PI*x),u=(q+W)/(2*W);
+  h[q+W]=sc*(0.42-0.5*Math.cos(2*Math.PI*u)+0.08*Math.cos(4*Math.PI*u))}
+ for(let r=0;r<U;r++){let t=0;for(let q=r;q<=2*W;q+=U)t+=h[q];S[r]=t}
+ return _spH[U]={h,S,W}}
+// Windowed-sinc interpolation of source frames [s,s+len) to U times the rate (odd reflection past the file ends).
+function spUpsample(x,lo,s,len,nTot,U,out){
+ if(U===1){for(let i=0;i<len;i++)out[i]=x[s-lo+i];return}
+ const {h,S,W}=spKernel(U),HALF=SPECIAL_HALF,P=HALF+2,xp=new Float64Array(len+2*P),xl=x.length;
+ const g=i=>x[i<0?0:i>=xl?xl-1:i];
+ for(let t=0;t<xp.length;t++){const m=s-P+t;
+  xp[t]=m<0?2*g(-lo)-g(Math.min(-m,nTot-1)-lo):m>nTot-1?2*g(nTot-1-lo)-g(nTot-1-Math.min(m-nTot+1,nTot-1)-lo):g(m-lo)}
+ const N=len*U;
+ for(let j=0,q=0,r=0;j<N;j++){
+  let acc=0,xi=q+HALF+P;for(let kk=r;kk<=2*W;kk+=U,xi--)acc+=h[kk]*xp[xi];
+  out[j]=acc/S[r];if(++r===U){r=0;q++}}}
+// StereoRepanner.process, sample for sample (parity of the global sample index, 0.5 gain, joint RMS compensation, clamp).
+function spRepan(L,R,g0,BU){
+ const n=L.length,tl=new Float64Array(n),tr=new Float64Array(n),nb=Math.max(1,Math.ceil(n/BU)),
+  o=new Float64Array(nb),p=new Float64Array(nb),g=new Float64Array(nb);
+ for(let i=0;i<n;i++){const l=L[i],r=R[i],b=(i/BU)|0;o[b]+=l*l+r*r;const lm=l*0.5,rm=r*0.5;let lf,rf;
+  if((g0+i)%2===0){lf=lm;rf=rm}else{const M=(lm+rm)*0.5,Sd=lm-rm;lf=Sd-M*0.5;rf=Sd+M*0.5}
+  tl[i]=lf;tr[i]=rf;p[b]+=lf*lf+rf*rf}
+ for(let b=0;b<nb;b++)g[b]=p[b]>1e-20?Math.sqrt(o[b]/p[b]):1;
+ for(let i=0;i<n;i++){
+  const q=(i+0.5)/BU-0.5,b0=Math.floor(q),t=q-b0,i0=b0<0?0:b0,i1=Math.min(nb-1,b0+1),
+   comp=g[i0]*(1-t)+g[i1]*t,a=tl[i]*comp,b=tr[i]*comp;
+  L[i]=a>1?1:a<-1?-1:a;R[i]=b>1?1:b<-1?-1:b}}
+function spFft(re,im,inv){if((re.length&(re.length-1))===0)eqFft(re,im,inv);else fft(re,im,inv)}
+// Two real channels in one complex FFT: spectrum of channel c at bin k (nk = mirrored bin).
+function spBin(zr,zi,k,nk,c){
+ return c===0?[(zr[k]+zr[nk])/2,(zi[k]-zi[nk])/2]:[(zi[k]+zi[nk])/2,-(zr[k]-zr[nk])/2]}
+function specialRender(span,lo,s,len,dry,nTot,rate,prof,B,follow){
+ const nc=span.length,U=spFactor(rate),N=len*U,e=s+len,profMax=prof.length>1?prof.length-1:0,tot=nTot*U;
+ if(len<16||nc>2){return span.map(x=>Float32Array.from(x.subarray(s-lo,e-lo)))}
+ // 1) upsample to the working rate (32-bit float)
+ const F=[],Pm=[];
+ for(let c=0;c<nc;c++){const u=new Float32Array(N);spUpsample(span[c],lo,s,len,nTot,U,u);F.push(u)}
+ // 2) re-panner (stereo only), then 3) profile gain, same arithmetic as the script (interleaved smoothing index)
+ if(nc===2)spRepan(F[0],F[1],s*U,2*B*U);
+ for(let c=0;c<nc;c++)Pm.push(new Float32Array(N));
+ {let acc=0,ii=0;
+  for(let f=0;f<N;f++){
+   const rel=tot>0?(s*U+f)/tot:0,idx=rel*profMax;let i1=Math.floor(idx),i2=Math.ceil(idx);const lp=idx-i1;
+   i1=Math.max(0,Math.min(profMax,i1));i2=Math.max(0,Math.min(profMax,i2));
+   const mv=prof[i1]*(1-lp)+prof[i2]*lp;
+   for(let c=0;c<nc;c++){acc+=mv;if(ii>=SMOOTH_WIN)acc-=mv;
+    const sm=acc/Math.min(ii+1,SMOOTH_WIN);Pm[c][f]=F[c][f]*Math.min(Math.max(0,sm),ATTENUATION);ii++}}}
+ // 4) match EQ on the whole oversampled chunk (L and R packed into one complex FFT)
+ const fr=new Float64Array(N),fi=new Float64Array(N),zr=new Float64Array(N),zi=new Float64Array(N);
+ for(let j=0;j<N;j++){fr[j]=F[0][j];zr[j]=Pm[0][j];if(nc>1){fi[j]=F[1][j];zi[j]=Pm[1][j]}}
+ F.length=0;Pm.length=0;
+ spFft(fr,fi,false);spFft(zr,zi,false);
+ const half=len>>1,hasNy=len%2===0;
+ // original (pre-stage) per-channel spectrum of the same chunk, for the level restore
+ let tr_=null,ti_=null;
+ if(SPECIAL_RESTORE){tr_=new Float64Array(len);ti_=new Float64Array(len);
+  for(let i=0;i<len;i++){tr_[i]=dry[0][s+i];if(nc>1)ti_[i]=dry[1][s+i]}
+  spFft(tr_,ti_,false)}
+ const Yr=[],Yi=[],Yp=[],Tp=[];
+ for(let c=0;c<nc;c++){Yr.push(new Float64Array(half+1));Yi.push(new Float64Array(half+1));Yp.push(new Float64Array(half+2));Tp.push(new Float64Array(half+2))}
+ const U2=U*U;
+ for(let k=0;k<=half;k++){
+  const nk=k===0?0:N-k,tk=k===0?0:len-k;
+  for(let c=0;c<nc;c++){
+   const [fre,fim]=spBin(fr,fi,k,nk,c),[pre,pim]=spBin(zr,zi,k,nk,c);
+   const mf=Math.hypot(fre,fim),mp=Math.hypot(pre,pim),g=mp>1e-9?mf/(mp+1e-9):1.0;
+   const yr=pre*g,yi=pim*g;Yr[c][k]=yr;Yi[c][k]=yi;Yp[c][k+1]=Yp[c][k]+yr*yr+yi*yi;
+   if(SPECIAL_RESTORE){const [tre,tim]=spBin(tr_,ti_,k,tk,c);Tp[c][k+1]=Tp[c][k]+(tre*tre+tim*tim)*U2}}}
+ // 5) level restore (real, smooth per-channel gains) and render down: keep the bins up to the file's Nyquist, scale by 1/U
+ const zdr=new Float64Array(len),zdi=new Float64Array(len);
+ for(let k=0;k<=half;k++){
+  let hw=Math.max(2,Math.round(k*0.116)),a=Math.max(0,k-hw),b=Math.min(half,k+hw)+1;
+  const d=[0,0,0,0]; // DLre,DLim,DRre,DRim
+  for(let c=0;c<nc;c++){
+   let cg=1;
+   if(SPECIAL_RESTORE){cg=Math.sqrt(((Tp[c][b]-Tp[c][a])+1e-12)/((Yp[c][b]-Yp[c][a])+1e-12));cg=cg<1e-3?1e-3:cg>1e3?1e3:cg}
+   d[2*c]=Yr[c][k]*cg/U;d[2*c+1]=Yi[c][k]*cg/U}
+  if(k===0||(hasNy&&k===half)){zdr[k]=d[0];zdi[k]=d[2]}
+  else{zdr[k]=d[0]-d[3];zdi[k]=d[1]+d[2];zdr[len-k]=d[0]+d[3];zdi[len-k]=-d[1]+d[2]}}
+ spFft(zdr,zdi,true);
+ const out=[];
+ for(let c=0;c<nc;c++){const x=new Float32Array(len),src=c===0?zdr:zdi;
+  for(let i=0;i<len;i++){const v=src[i];x[i]=v>1?1:v<-1?-1:v}
+  if(follow&&SPECIAL_RESTORE){matchLoudnessEnvelope(x,dry[c].subarray(s,e),B);for(let i=0;i<len;i++){const v=x[i];x[i]=v>1?1:v<-1?-1:v}}
+  out.push(x)}
+ return out}
+
 // Depth control: output = original (always 100%) + the processed audio phase-flipped at "depth"
 // (0% = nothing added, 100% = 0 dB). The result then goes through the real-time match EQ (tonal balance of the
 // original), the mid/side loudness match (hard clip at +/-1.0, no overall trim) and the final mask.
 function makeBlendEngine(dry,wet,rate,bits,am){
- const nc=wet.length,n=wet[0].length,CH=CHUNK_FRAMES,nChunks=Math.max(1,Math.ceil(n/CH));
- const B=Math.max(64,Math.round(rate*0.02)),MARGIN=6,NF=rate>=96000?8192:4096;
+ const nc=wet.length,n=wet[0].length,B=Math.max(64,Math.round(rate*0.02)),Bb=2*B,
+  SPX=Bb*Math.max(1,Math.min(3,Math.floor(16384/Bb))),
+  CH=(nc<=2&&SPECIAL_ENABLED&&am&&am.prof)?Math.max(4096,65536-2*SPX-Bb):CHUNK_FRAMES,nChunks=Math.max(1,Math.ceil(n/CH));
+ const MARGIN=10,NF=rate>=96000?8192:4096;
  const prof=am&&am.prof?amProfile():null;
+ const spOn=!!(prof&&SPECIAL_ENABLED&&nc<=2);
+ if(spOn)log(`Special stage before the final mask: audiomaskSPECIAL algorithm at ${rate*spFactor(rate)} Hz, 32-bit float`+(SPECIAL_RESTORE?', each channel returned to its original level.':'.'));
  const isInt=bits===8||bits===16||bits===24,maxVal=Math.pow(2,(isInt?bits:24)-1)-1,outDiv=maxVal+1;
  const clampMax=isInt?HEADROOM:1.0;
  const cl=x=>x>1?1:x<-1?-1:x;
@@ -862,6 +977,13 @@ function makeBlendEngine(dry,wet,rate,bits,am){
    if(d>0){matchLoudnessEnvelope(bM,rM,B);if(nc===2)matchLoudnessEnvelope(bS,rS,B)}
    for(let i=0;i<len;i++){const j=s-lo+i;
     if(nc===1)out[0][i]=cl(bM[j]);else{out[0][i]=cl(bM[j]+bS[j]);out[1][i]=cl(bM[j]-bS[j])}}
+   // 2b) special stage: the audiomaskSPECIAL algorithm, oversampled, rendered back down right before the final mask
+   if(spOn){
+    const sp=Array.from({length:nc},()=>new Float32Array(m));
+    for(let i=0;i<m;i++){if(nc===1)sp[0][i]=cl(bM[i]);else{sp[0][i]=cl(bM[i]+bS[i]);sp[1][i]=cl(bM[i]-bS[i])}}
+    const s2=Math.max(0,Math.floor((s-SPX)/Bb)*Bb),e2=Math.min(n,s2+65536);
+    const r2=specialRender(sp,lo,s2,e2-s2,dry,n,rate,prof,B,d>0);
+    for(let c=0;c<nc;c++)out[c].set(r2[c].subarray(s-s2,s-s2+len))}
   }else{
    for(let c=0;c<nc;c++)for(let i=0;i<len;i++)out[c][i]=cl(eq[c][i])}
   // 3) final mask

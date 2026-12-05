@@ -82,21 +82,13 @@ footer{margin-top:28px;color:var(--mut);font-size:13px;text-align:center}
 <section class="card" id="apanel"><h2><span class="n">4</span>Sound</h2>
 <div class="field"><div class="seg" id="seg-amode"><button type="button" data-v="off">Off</button><button type="button" data-v="heavy" class="on">Boosted</button></div><p class="help" id="ahelp"></p></div>
 <p class="help" id="mp4audiohelp">In a video, processed sound is re-encoded with the same method as the original ChromaWave (lossless-leaning high-bitrate codec, aligned to the WAV result). With Sound set to Off, the original audio track is copied unchanged.</p>
-<div class="field" id="audioexport" role="group" aria-label="Audio format settings" aria-describedby="audioexporthelp">
-<div class="row">
-<div><label class="lbl" for="exportRate">Sample rate</label>
-<select id="exportRate"><option value="0" selected>Same as source</option><option value="44100">44.1 kHz</option><option value="48000">48 kHz</option><option value="88200">88.2 kHz</option><option value="96000">96 kHz</option><option value="176400">176.4 kHz</option><option value="192000">192 kHz</option></select></div>
-<div><label class="lbl" for="exportBits">Bit depth</label>
-<select id="exportBits"><option value="0" selected>Same as source</option><option value="16">16-bit PCM</option><option value="24">24-bit PCM</option><option value="32">32-bit float</option></select></div>
-</div>
-<p class="help" id="audioexporthelp">Audio is converted to this format before processing, so the processing runs at the rate and bit depth you pick. "Same as source" keeps a WAV exactly as it is; other sources and video audio are decoded to 32-bit float. Video audio is re-encoded by the browser, which may resample to a rate its encoder supports.</p>
-</div></section>
+</section>
 <section class="card"><h2><span class="n" id="gon">5</span>Start</h2>
 <div class="actions"><button class="main" id="go" disabled>Start</button><button class="ghost" id="stop" disabled>Cancel</button><span id="stat">Choose a file to begin.</span></div>
 <div id="bar"><div id="fill"></div></div><div id="res"></div>
 </section>
 <section class="card hide" id="blendcard"><h2>Set the depth</h2>
-<p class="help" style="margin:0 0 14px">The original always stays at 100%. The processed sound is phase-flipped and blended in at the depth you choose. A real-time match EQ keeps the tonal balance of the original, and the loudness match and final mask are applied live, so the preview sounds the same as the export. Press GO! when you like it.</p>
+<p class="help" style="margin:0 0 14px">Your sound has already been through one full processing pass; that result is the original here and always stays at 100%. The processed sound is phase-flipped and blended in at the depth you choose. A real-time match EQ keeps the tonal balance of the original, and the loudness match and final mask are applied live, so the preview sounds the same as the export. Press GO! when you like it.</p>
 <div class="player"><button class="ghost" id="bpl" type="button">&#9654; Play</button><input id="bseek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="btime">0:00 / 0:00</span></div>
 <div class="field"><label class="lbl" for="bmix">Depth</label>
 <input id="bmix" type="range" min="0" max="100" step="1" value="50" aria-label="Depth">
@@ -206,7 +198,6 @@ function refresh(){
  applyAmode();applyFps();
  $('apanel').classList.toggle('hide',isI);
  $('mp4audiohelp').classList.toggle('hide',ao||isI);
- $('exportRate').disabled=$('exportBits').disabled=busy;
  $('ocard').classList.toggle('hide',isA||isI);
  $('vcard').classList.toggle('hide',isA||(!isI&&ao));
  $('fpsrow').closest('.field').classList.toggle('hide',isI);
@@ -724,6 +715,15 @@ async function enhanceWav(buf,am,opts={}){
  const fin=opts.finalMask===false?aligned.ch:await finalMaskPass(matchMidSideLoudness(aligned.ch,reference,processed.sampleRate),processed.sampleRate,bits,am);
  return makeWav(fin,processed.sampleRate,bits)}
 
+// Pass 1 = the complete indexReference.html audio processing, final mask included. Its output is the input (and the
+// "original") for pass 2, the depth blend below.
+async function firstPass(buf,am){
+ log('Pass 1 of 2: full reference processing.');
+ const out=await enhanceWav(buf,am);
+ if(cancel)throw Error('cancelled');
+ log('Pass 2 of 2: using the pass 1 result as the input.');
+ return out}
+
 // Before the final mask: set the RMS loudness of the mid (L+R)/2 and side (L-R)/2 signals to exactly
 // that of the original audio (mono: the single channel is treated as mid). Gains are plain linear
 // scalars, so the stereo image and timing are untouched. Samples past full scale are hard-clipped at
@@ -833,7 +833,7 @@ function makeBlendEngine(dry,wet,rate,bits,am){
  const nc=wet.length,n=wet[0].length,CH=CHUNK_FRAMES,nChunks=Math.max(1,Math.ceil(n/CH));
  const B=Math.max(64,Math.round(rate*0.02)),MARGIN=6,NF=rate>=96000?8192:4096;
  const prof=am&&am.prof?amProfile():null;
- const isInt=bits===16||bits===24,maxVal=bits===16?32767:8388607,outDiv=bits===16?32768:8388608;
+ const isInt=bits===8||bits===16||bits===24,maxVal=Math.pow(2,(isInt?bits:24)-1)-1,outDiv=maxVal+1;
  const clampMax=isInt?HEADROOM:1.0;
  const cl=x=>x>1?1:x<-1?-1:x;
  // Polarity reference: find which way the processed audio is in phase with the original on each channel; depth
@@ -891,29 +891,68 @@ function makeBlendEngine(dry,wet,rate,bits,am){
     progress((k+1)/nChunks);await new Promise(r=>setTimeout(r,0))}
    return out}}}
 
+// Preview playback. The rendered samples are streamed unchanged, in order, through one AudioWorklet running at the
+// audio's own sample rate. Separate AudioBufferSourceNodes are avoided because Chrome resamples/interpolates each one
+// on its own (audible seams and a duller top end whenever the device rate or a start time does not fall on a sample).
+const PREVIEW_WORKLET=`registerProcessor('cw-stream',class extends AudioWorkletProcessor{
+ constructor(){super();this.q=[];this.off=0;this.pos=0;this.sent=0;this.on=false;this.last=false;this.tick=0;this.dead=false;
+  this.port.onmessage=e=>{const m=e.data;if(m.stop){this.dead=true;return}if(m.play){this.on=true;return}this.q.push(m);if(m.last)this.last=true}}
+ process(inputs,outputs){if(this.dead)return false;const o=outputs[0],N=o[0].length;let i=0;
+  while(this.on&&i<N&&this.q.length){const c=this.q[0],len=c.ch[0].length,k=Math.min(N-i,len-this.off);
+   for(let n=0;n<o.length;n++){const x=c.ch[Math.min(n,c.ch.length-1)];o[n].set(x.subarray(this.off,this.off+k),i)}
+   i+=k;this.off+=k;this.pos=c.f+this.off;if(this.off>=len){this.q.shift();this.off=0}}
+  const end=this.on&&this.last&&!this.q.length;
+  if(this.on&&(end||++this.tick>=16)){this.tick=0;this.port.postMessage({pos:this.pos,end})}
+  if(end)this.dead=true;return !end}})`;
 function makePreviewPlayer(eng,onEnd){
- const rate=eng.rate,n=eng.n,CH=eng.CH;
- let ctx=null,gen=0,playing=false,pos=0,nodes=[],segs=[];
- const stopNodes=()=>{for(const x of nodes){x.onended=null;try{x.stop()}catch{}}nodes=[];segs=[]};
- const getPos=()=>{if(!playing||!ctx)return pos;const now=ctx.currentTime;let sg=null;for(const q of segs)if(q.t<=now)sg=q;
+ const rate=eng.rate,n=eng.n,CH=eng.CH,nc=eng.nc;
+ let ctx=null,ready=null,gen=0,playing=false,pos=0,node=null,nodes=[],segs=[];
+ const stopNodes=()=>{if(node){node.port.onmessage=null;node.port.postMessage({stop:true});node.disconnect();node=null}
+  for(const x of nodes){x.onended=null;try{x.stop()}catch{}}nodes=[];segs=[]};
+ const getPos=()=>{if(!playing||!ctx||!segs.length)return pos;const now=ctx.currentTime;let sg=null;for(const q of segs)if(q.t<=now)sg=q;
   return sg?Math.min(n,sg.f+(now-sg.t)*rate):pos};
+ function open(){
+  const AC=window.AudioContext||window.webkitAudioContext;
+  try{ctx=new AC({sampleRate:rate,latencyHint:'playback'})}catch{ctx=new AC()}
+  if(nc>2&&ctx.destination.maxChannelCount>=nc)ctx.destination.channelCount=nc;
+  ready=(async()=>{
+   if(ctx.sampleRate!==rate||!ctx.audioWorklet)return false;
+   const url=URL.createObjectURL(new Blob([PREVIEW_WORKLET],{type:'text/javascript'}));
+   try{await ctx.audioWorklet.addModule(url);return true}catch{return false}finally{URL.revokeObjectURL(url)}})()}
  async function start(f){
   stopNodes();const g=++gen;pos=Math.max(0,Math.min(n-1,Math.floor(f)));playing=true;
-  if(!ctx)ctx=new (window.AudioContext||window.webkitAudioContext)();
-  try{await ctx.resume()}catch{}
-  let k=Math.floor(pos/CH),off=pos-k*CH,t=0,first=true;
-  while(g===gen&&k<eng.nChunks){
-   const c=await eng.render(k);if(g!==gen)return;
-   const buf=ctx.createBuffer(c.ch.length,c.len,rate);
-   c.ch.forEach((x,i)=>buf.copyToChannel(x,i));
-   const src=ctx.createBufferSource();src.buffer=buf;src.connect(ctx.destination);
-   const when=first?ctx.currentTime+0.03:Math.max(t,ctx.currentTime+0.01);
-   src.start(when,off/rate);nodes.push(src);segs.push({t:when,f:k*CH+off});
-   t=when+(c.len-off)/rate;off=0;first=false;k++;
-   if(k>=eng.nChunks)src.onended=()=>{if(g===gen){playing=false;pos=0;stopNodes();onEnd()}};
-   while(g===gen&&k<eng.nChunks&&t-ctx.currentTime>1.2)await new Promise(r=>setTimeout(r,80))}}
- return {start,getPos,get playing(){return playing},
-  pause(){pos=getPos();playing=false;gen++;stopNodes()},
+  if(!ctx)open();
+  const resumed=ctx.resume().catch(()=>{});
+  const worklet=await ready;await resumed;if(g!==gen)return;
+  let k=Math.floor(pos/CH),off=pos-k*CH;
+  const finish=()=>{if(g===gen){playing=false;pos=0;stopNodes();onEnd()}};
+  if(worklet){
+   const nd=node=new AudioWorkletNode(ctx,'cw-stream',{numberOfInputs:0,outputChannelCount:[nc]});
+   let heard=pos,sent=pos,started=false;
+   nd.port.onmessage=e=>{if(g!==gen)return;heard=pos=Math.min(n,e.data.pos);if(e.data.end)finish()};
+   nd.connect(ctx.destination);
+   while(g===gen&&k<eng.nChunks){
+    const c=await eng.render(k);if(g!==gen)return;
+    const ch=c.ch.map(x=>x.slice(off));
+    nd.port.postMessage({ch,f:c.s+off,last:k===eng.nChunks-1},ch.map(x=>x.buffer));
+    sent=c.s+c.len;off=0;k++;
+    if(!started&&(sent-heard>=rate*2||k>=eng.nChunks)){started=true;nd.port.postMessage({play:true})}
+    while(g===gen&&started&&k<eng.nChunks&&sent-heard>rate*8)await new Promise(r=>setTimeout(r,80))}
+  }else{
+   // Fallback (no worklet, or the device refuses this sample rate): schedule buffers on whole sample frames.
+   const sr=ctx.sampleRate;let t=0,first=true;
+   while(g===gen&&k<eng.nChunks){
+    const c=await eng.render(k);if(g!==gen)return;
+    const buf=ctx.createBuffer(c.ch.length,c.len,rate);
+    c.ch.forEach((x,i)=>buf.copyToChannel(x,i));
+    const src=ctx.createBufferSource();src.buffer=buf;src.connect(ctx.destination);
+    const when=first||t<ctx.currentTime+0.01?Math.ceil((ctx.currentTime+0.05)*sr)/sr:t;
+    src.start(when,off/rate);nodes.push(src);segs.push({t:when,f:k*CH+off});
+    t=Math.round((when+(c.len-off)/rate)*sr)/sr;off=0;first=false;k++;
+    if(k>=eng.nChunks)src.onended=finish;
+    while(g===gen&&k<eng.nChunks&&t-ctx.currentTime>6)await new Promise(r=>setTimeout(r,80))}}}
+ return {start,getPos,get playing(){return playing},get context(){return ctx},
+  pause(){pos=Math.floor(getPos());playing=false;gen++;stopNodes()},
   seek(f){if(playing)start(f);else pos=Math.max(0,Math.min(n-1,Math.floor(f)))},
   destroy(){gen++;playing=false;stopNodes();if(ctx){try{ctx.close()}catch{}ctx=null}}}}
 
@@ -1059,7 +1098,7 @@ const ENH_WORKER=[enhRms,enhResample,enhProfile,enhFft,enhLag,enhShift,enhRun].m
  '\nonmessage=e=>{try{const r=enhRun(e.data,p=>postMessage({p}));postMessage({ch:r.ch,rate:r.rate,lag:r.lag,conf:r.conf},r.ch.map(d=>d.buffer))}catch(x){postMessage({err:String(x&&x.message||x)})}};';
 
 const Tus=s=>s.cts*1e6/s.timescale;
-const aset=()=>({SR:+$('exportRate').value||0,BD:+$('exportBits').value||0,PASS:Math.max(1,Math.round(+$('apass').value)||50),AM:{prof:$('apreprof').checked,repan:$('aprepan').checked}});
+const aset=()=>({PASS:Math.max(1,Math.round(+$('apass').value)||50),AM:{prof:$('apreprof').checked,repan:$('aprepan').checked}});
 
 function enhance(ch,rate,target,bits,passes,finalRate,am){
  return new Promise((res,rej)=>{
@@ -1178,23 +1217,73 @@ function parseWav(ab){
   else x=v.getInt32(p,true)/2147483648;
   out[c][i]=x;p+=bps}
  return {channels:out,sampleRate:sr}}
-function makeWav(chs,sr,bits){
+function makeWav(chs,sr,bits,exact,int32){
  const nc=chs.length,n=chs[0].length,bps=bits/8,dataLen=n*nc*bps,paddedLen=dataLen+(dataLen%2);
  if(44+paddedLen>4294967295)throw Error('Result is too large for a WAV file (4 GB limit).');
  const buf=new ArrayBuffer(44+paddedLen),v=new DataView(buf),ws=(o,s)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i))};
  ws(0,'RIFF');v.setUint32(4,36+paddedLen,true);ws(8,'WAVE');ws(12,'fmt ');v.setUint32(16,16,true);
- v.setUint16(20,bits===32?3:1,true);v.setUint16(22,nc,true);v.setUint32(24,sr,true);
+ v.setUint16(20,bits===32&&!int32?3:1,true);v.setUint16(22,nc,true);v.setUint32(24,sr,true);
  v.setUint32(28,sr*nc*bps,true);v.setUint16(32,nc*bps,true);v.setUint16(34,bits,true);ws(36,'data');v.setUint32(40,dataLen,true);
  let o=44;
  for(let i=0;i<n;i++)for(let c=0;c<nc;c++){const x=chs[c][i];
-  if(bits===32){v.setFloat32(o,x,true);o+=4}
+  if(bits===32&&!int32){v.setFloat32(o,x,true);o+=4}
   else{const s=x>1?1:x<-1?-1:x;
-   if(bits===16){v.setInt16(o,Math.round(s*32767),true);o+=2}
-   else{const q=Math.round(s*8388607);v.setUint8(o,q&255);v.setUint8(o+1,(q>>8)&255);v.setUint8(o+2,(q>>16)&255);o+=3}}}
+   if(bits===32){v.setInt32(o,Math.max(-2147483648,Math.min(2147483647,Math.round(s*(exact?2147483648:2147483647)))),true);o+=4;continue}
+   if(bits===8){v.setUint8(o,Math.max(0,Math.min(255,Math.round(s*(exact?128:127))+128)));o+=1;continue}
+   if(bits===16){v.setInt16(o,exact?Math.min(32767,Math.round(s*32768)):Math.round(s*32767),true);o+=2}
+   else{const q=exact?Math.min(8388607,Math.round(s*8388608)):Math.round(s*8388607);v.setUint8(o,q&255);v.setUint8(o+1,(q>>8)&255);v.setUint8(o+2,(q>>16)&255);o+=3}}}
  return buf}
 async function sha256(buf){try{return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',buf))).map(b=>b.toString(16).padStart(2,'0')).join('')}catch{return null}}
 
+// The browser decoder resamples to whatever rate its context runs at (by default the sound card's), so read the
+// file's own rate from its header and decode at that. Returns 0 when unknown.
+async function sniffRate(f){
+ try{
+  let b=new Uint8Array(await f.slice(0,262144).arrayBuffer());
+  const str=(o,n)=>String.fromCharCode(...b.subarray(o,o+n));
+  if(str(0,4)==='fLaC')return (b[18]<<12)|(b[19]<<4)|(b[20]>>4);
+  if(str(0,4)==='OggS'){const h=str(0,200);if(h.includes('OpusHead'))return 48000;const i=h.indexOf('\x01vorbis');return i<0?0:new DataView(b.buffer).getUint32(i+12,true)}
+  if(str(4,4)==='ftyp'){if(!window.MP4Box)await loadScript(['mp4box']);
+   const {info}=await demux(f,false),t=info.audioTracks[0];
+   return t&&!/^mp4a\.40\.(5|29)$/.test(t.codec)&&t.audio.sample_rate>=32000?t.audio.sample_rate:0}
+  if(str(0,4)==='FORM'){for(let o=12;o+26<=b.length;){const v=new DataView(b.buffer,o),size=v.getUint32(4);
+    if(str(o,4)==='COMM')return Math.round(v.getUint32(18)*Math.pow(2,(v.getUint16(16)&32767)-16383-31));o+=8+size+(size&1)}return 0}
+  if(b[0]===255&&(b[1]&246)===240)return [96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350][(b[2]>>2)&15]||0;
+  let o=0;
+  if(str(0,3)==='ID3'){o=10+((b[6]&127)<<21|(b[7]&127)<<14|(b[8]&127)<<7|(b[9]&127));b=new Uint8Array(await f.slice(o,o+65536).arrayBuffer());o=0}
+  else if(!(b[0]===255&&(b[1]&224)===224))return 0;
+  for(;o+4<b.length;o++){
+   const v=(b[o+1]>>3)&3,layer=(b[o+1]>>1)&3,br=b[o+2]>>4,sr=(b[o+2]>>2)&3;
+   if(b[o]!==255||(b[o+1]&224)!==224||v===1||layer!==1||br===0||br===15||sr===3)continue;
+   const rate=[44100,48000,32000][sr]/(v===3?1:v===2?2:4);
+   const kbps=(v===3?[0,32,40,48,56,64,80,96,112,128,160,192,224,256,320]:[0,8,16,24,32,40,48,56,64,80,96,112,128,144,160])[br];
+   const nx=o+Math.floor((v===3?144:72)*kbps*1000/rate)+((b[o+2]>>1)&1);
+   if(nx+2<b.length&&b[nx]===255&&(b[nx+1]&254)===(b[o+1]&254))return rate}
+ }catch{}
+ return 0}
+
+// Bit depth and sample format of the source. Lossy codecs (AAC, MP3, Opus, Vorbis) have no PCM bit depth; they are
+// handled as 32-bit float, which holds the decoder's output unchanged.
+async function sniffFormat(f){
+ const flt={bits:32,int32:false};
+ try{
+  const read=async(o,n)=>new DataView(await f.slice(o,o+n).arrayBuffer());
+  const tag=(v,o)=>String.fromCharCode(v.getUint8(o),v.getUint8(o+1),v.getUint8(o+2),v.getUint8(o+3));
+  const pcm=b=>b<=8?{bits:8,int32:false}:b<=16?{bits:16,int32:false}:b<=24?{bits:24,int32:false}:{bits:32,int32:true};
+  const h=await read(0,64);
+  if(tag(h,0)==='fLaC')return pcm((((h.getUint8(20)&1)<<4)|(h.getUint8(21)>>4))+1);
+  const wav=tag(h,0)==='RIFF'&&tag(h,8)==='WAVE',aif=tag(h,0)==='FORM'&&/^AIF[FC]$/.test(tag(h,8));
+  if(!wav&&!aif)return flt;
+  for(let o=12;o+8<=f.size;){
+   const c=await read(o,48),id=tag(c,0),size=c.getUint32(4,wav);
+   if(wav&&id==='fmt '){let t=c.getUint16(8,true);const b=c.getUint16(22,true);if(t===0xFFFE)t=c.getUint16(32,true);return t===1?pcm(b):flt}
+   if(aif&&id==='COMM'){const comp=tag(h,8)==='AIFC'?tag(c,26):'NONE';return /^(NONE|sowt|twos|in24|in32)$/.test(comp)?pcm(c.getUint16(14)):flt}
+   o+=8+size+(size&1)}
+ }catch{}
+ return flt}
+
 async function decodeWithContext(f,targetRate=0){
+ if(!targetRate)targetRate=await sniffRate(f);
  const Offline=window.OfflineAudioContext||window.webkitOfflineAudioContext;
  const AC=window.AudioContext||window.webkitAudioContext;
  let ctx;
@@ -1322,11 +1411,12 @@ async function loadAudio(f,targetRate=0){
 async function pickAudioEnc(nch,rate){
  if(!window.AudioEncoder)return null;
  const alt=rate%44100===0?44100:48000,seen=new Set();
+ // Chrome's AAC encoder tops out at 192 kbps, so step down in AAC (what Safari plays natively) before using Opus.
  for(const [k,r] of [['aac',rate],['aac',alt],['aac',48000],['opus',48000]]){
   if(seen.has(k+r))continue;seen.add(k+r);
-  const cfg=k==='aac'?{codec:'mp4a.40.2',sampleRate:r,numberOfChannels:nch,bitrate:nch>1?320000:192000}
-                     :{codec:'opus',sampleRate:r,numberOfChannels:nch,bitrate:nch>1?256000:128000};
-  try{if((await AudioEncoder.isConfigSupported(cfg)).supported)return {key:k,rate:r,cfg}}catch{}}
+  for(const br of k==='aac'?(nch>1?[320000,192000]:[192000,128000]):[nch>1?256000:128000]){
+   const cfg={codec:k==='aac'?'mp4a.40.2':'opus',sampleRate:r,numberOfChannels:nch,bitrate:br};
+   try{if((await AudioEncoder.isConfigSupported(cfg)).supported)return {key:k,rate:r,cfg}}catch{}}}
  return null}
 async function encodeAudio(ch,sr,cfg){
  const nc=ch.length,n=ch[0].length,chunks=[];let meta0=null,err=null;
@@ -1346,7 +1436,7 @@ async function encodeAudio(ch,sr,cfg){
  const dflt=cfg.codec==='opus'?20000:Math.round(1024*1e6/sr);for(const c of chunks)if(!c.dur)c.dur=dflt;
  return {chunks,meta0}}
 async function buildEnhancedAudio(mp,info,a,base){
- const at=info.audioTracks[0],{SR,BD,AM}=aset();
+ const at=info.audioTracks[0],{AM}=aset();
  stat('Decoding audio...');
  let src;
  try{src=await decodeMp4Audio(mp,at,a)}
@@ -1356,21 +1446,28 @@ async function buildEnhancedAudio(mp,info,a,base){
  log(`Audio: ${nc} ch, ${src.sampleRate} Hz, ${(src.channels[0].length/src.sampleRate).toFixed(1)} s`);
  log(`Audio mode: ${amode}.`);
 
- const wRate=SR||src.sampleRate,wBits=BD||32;
- if(wRate!==src.sampleRate)log(`Converting audio to ${wRate} Hz before processing.`);
- log(`Processing format: ${wRate} Hz, ${wBits===32?'32-bit float':wBits+'-bit PCM'}.`);
- const wIn=wRate===src.sampleRate?src.channels:await resampleAudioOnly(src.channels,src.sampleRate,wRate);
- const parts=await enhanceWav(makeWav(wIn,wRate,wBits),AM,{parts:true});
- let out={ch:parts.wet,rate:parts.rate};
+ // A video's AAC/Opus track has no PCM bit depth, so it is processed as 32-bit float at the source sample rate.
+ const wRate=src.sampleRate,wBits=32;
+ log(`Processing format: source ${wRate} Hz, 32-bit float.`);
+ const wIn=src.channels;
+ log('Pass 1 of 2: full reference processing.');
+ const wav1=await enhanceWav(makeWav(wIn,wRate,wBits),AM,{finalMask:false}),pw=parseWav(wav1);
+ let first1={ch:pw.channels,rate:pw.sampleRate};
+ const reference=src.sampleRate===first1.rate?src.channels:enhResample(src.channels,src.sampleRate,first1.rate);
+ first1.ch=await finalMaskPass(AM&&AM.prof?matchMidSideLoudness(first1.ch,reference,first1.rate):first1.ch,first1.rate,wBits,AM);
+ first1.ch=syncAlign(reference,first1.ch,first1.rate,'Pass 1 alignment').ch;
+ if(cancel)throw Error('cancelled');
+ log('Pass 2 of 2: using the pass 1 result as the input.');
+ const parts=await enhanceWav(makeWav(first1.ch,first1.rate,wBits),AM,{parts:true});
+ const out={rate:parts.rate};
+ // Exactly the samples the preview played: nothing is shifted or re-processed after GO!.
+ out.ch=await chooseBlend(parts.dry,parts.wet,parts.rate,parts.bits,AM);
  const pick=await pickAudioEnc(nc,out.rate);
  if(!pick)throw Error('this browser has no audio encoder for '+nc+' channel(s)');
- if(pick.rate!==out.rate){log(`Note: ${out.rate} Hz cannot be stored in ${pick.key.toUpperCase()} here, so the audio is resampled to ${pick.rate} Hz as a last step.`);
-  out={ch:enhResample(out.ch,out.rate,pick.rate),rate:pick.rate}}
- log(`Audio is re-encoded as ${pick.key.toUpperCase()} at ${pick.rate} Hz (high bitrate to stay close to the WAV result).`);
- const reference=src.sampleRate===out.rate?src.channels:enhResample(src.channels,src.sampleRate,out.rate);
- out.ch=await chooseBlend(syncFit(reference,out.ch[0].length),out.ch,out.rate,parts.bits,AM);
+ if(pick.rate!==out.rate){log(`Note: this browser cannot store ${out.rate} Hz in an MP4, so only the final encode is converted to ${pick.rate} Hz.`);
+  out.ch=enhResample(out.ch,out.rate,pick.rate);out.rate=pick.rate}
+ log(`Audio is re-encoded as ${pick.key.toUpperCase()} at ${pick.rate} Hz, ${pick.cfg.bitrate/1000} kbps.`);
  stat('Encoding audio...');
- out.ch=syncAlign(reference,out.ch,out.rate,'Final-rate audio alignment').ch;
  const e=await encodeAudio(out.ch,out.rate,pick.cfg);
  const delay=await measureEncodedDelay(e,out.ch,out.rate);
  const sourceOffset=audioRelativeStart(src,mp,at,base,info.videoTracks[0]);
@@ -1430,37 +1527,33 @@ async function resampleAudioOnly(channels,inRate,outRate){
  return output;
 }
 
+const fmtName=f=>f.bits===32?(f.int32?'32-bit PCM':'32-bit float'):f.bits+'-bit PCM';
 async function runAudio(){
  busy=true;cancel=false;$('go').disabled=true;$('stop').disabled=false;$('res').innerHTML='';$('log').textContent='';$('fill').style.width='0%';
- const {SR,BD,AM}=aset();
- $('exportRate').disabled=$('exportBits').disabled=true;
+ const {AM}=aset();
  stat('Reading audio...');
  const t0=performance.now();
  let wavIn=null,inInfo='',src=null;
  const isWav=WAV_EXT.test(file.name)||/^audio\/(x-)?wav(e)?$/.test(file.type);
- const convert=!!(SR||BD);
- if(isWav&&!convert){
+ const fmt=await sniffFormat(file);
+ if(isWav){
 
   wavIn=await file.arrayBuffer();inInfo='WAV file as-is'}
- else if(isWav){
-  try{const pw=parseWav(await file.arrayBuffer());if(pw)src={channels:pw.channels,sampleRate:pw.sampleRate}}catch{}}
  if(!wavIn){
   if(!src)src=await loadAudio(file);
   if(cancel)throw Error('cancelled');
   if(!src.channels[0].length)throw Error('The audio is empty.');
   log(`Audio: ${src.channels.length} ch, ${src.sampleRate} Hz, ${(src.channels[0].length/src.sampleRate).toFixed(1)} s`);
-  const wRate=SR||src.sampleRate,wBits=BD||32;
-  const wch=wRate===src.sampleRate?src.channels:await resampleAudioOnly(src.channels,src.sampleRate,wRate);
-  wavIn=makeWav(wch,wRate,wBits);inInfo=`decoded to WAV at ${wRate} Hz, ${wBits===32?'32-bit float':wBits+'-bit PCM'}`}
+  wavIn=makeWav(src.channels,src.sampleRate,fmt.bits,true,fmt.int32);inInfo=`decoded to WAV at the source's ${src.sampleRate} Hz, ${fmtName(fmt)}`}
  log(`Audio mode: ${amode}, input ${inInfo}.`);
  let wav;
- const blendWav=async buf=>{const p=await enhanceWav(buf,AM,{parts:true});return makeWav(await chooseBlend(p.dry,p.wet,p.rate,p.bits,AM),p.rate,p.bits)};
+ const blendWav=async buf=>{const p=await enhanceWav(await firstPass(buf,AM),AM,{parts:true});return makeWav(await chooseBlend(p.dry,p.wet,p.rate,fmt.int32?32:fmt.bits,AM),p.rate,fmt.bits,true,fmt.int32)};
  try{wav=$('aenh').checked?await blendWav(wavIn):wavIn}
  catch(e){
   if(e&&e.message==='cancelled')throw e;
   if(src)throw e;
   log('Could not read this WAV directly ('+(e.message||e)+'); converting it first.');
-  src=await loadAudio(file);wavIn=makeWav(src.channels,src.sampleRate,BD||32);wav=await blendWav(wavIn)}
+  src=await loadAudio(file);wavIn=makeWav(src.channels,src.sampleRate,fmt.bits,true,fmt.int32);wav=await blendWav(wavIn)}
  let rateOut=0,outBits=0;
  {const hd=new DataView(wav);rateOut=hd.getUint32(24,true);outBits=hd.getUint16(34,true)}
  stat('Writing WAV...');

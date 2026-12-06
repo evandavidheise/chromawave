@@ -59,8 +59,8 @@ details.sec{margin-top:16px}details.sec>summary{cursor:pointer;color:var(--mut);
 .lictext summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--ac);padding:6px 0}
 .lictext pre{white-space:pre-wrap;background:var(--soft);padding:14px;border-radius:12px;font:12px/1.55 ui-monospace,Consolas,monospace;margin:6px 0 0}
 .player{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:18px}
-.player input[type=range]{flex:1;min-width:140px}#btime{color:var(--mut);font-size:14px;font-variant-numeric:tabular-nums}
-#bmix{width:100%}.mixlbl{display:grid;grid-template-columns:1fr 1fr 1fr;color:var(--mut);font-size:13px;margin-top:4px;line-height:1.3}.mixlbl span:nth-child(2){text-align:center}.mixlbl span:first-child{text-align:left}.mixlbl span:last-child{text-align:right}
+.player input[type=range]{flex:1;min-width:140px}#btime,#atime{color:var(--mut);font-size:14px;font-variant-numeric:tabular-nums}
+#bmix,#amix{width:100%}.mixlbl{display:grid;grid-template-columns:1fr 1fr 1fr;color:var(--mut);font-size:13px;margin-top:4px;line-height:1.3}.mixlbl span:nth-child(2){text-align:center}.mixlbl span:first-child{text-align:left}.mixlbl span:last-child{text-align:right}
 footer{margin-top:28px;color:var(--mut);font-size:13px;text-align:center}
 </style></head><body>
 <div class="wrap">
@@ -95,6 +95,14 @@ footer{margin-top:28px;color:var(--mut);font-size:13px;text-align:center}
 <div class="mixlbl"><span>0% &middot; no effect<br>less depth</span><span>100% &middot; maximum<br>more depth</span></div>
 <p class="help" id="bread"></p></div>
 <div class="actions"><button class="main" id="bgo" type="button">GO!</button></div></section>
+<section class="card hide" id="acard"><h2>Set the artifact volume</h2>
+<p class="help" style="margin:0 0 14px">The finished sound has been compared with your original. Frequency content that was missing has been put back, and everything that was never in the original (artifacts) has been separated out. This slider sets how loudly those artifacts are blended back in with the processed sound. At 0% they are fully removed (closest to the original); at 100% they are fully back (the full processed character). Listen, then press Save.</p>
+<div class="player"><button class="ghost" id="apl" type="button">&#9654; Play</button><input id="aseek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="atime">0:00 / 0:00</span></div>
+<div class="field"><label class="lbl" for="amix">Artifact volume</label>
+<input id="amix" type="range" min="0" max="100" step="1" value="50" aria-label="Artifact volume">
+<div class="mixlbl"><span>0% &middot; artifacts removed<br>sounds like the original</span><span></span><span>100% &middot; artifacts back<br>full processed sound</span></div>
+<p class="help" id="aread"></p></div>
+<div class="actions"><button class="main" id="ago" type="button">Save</button></div></section>
 </div>
 <div hidden id="fixed"><canvas id="pv" width="640" height="360"></canvas><pre id="log"></pre>
  <select id="reuse"><option value="-9" selected>-9</option><option value="0">0</option></select>
@@ -1162,9 +1170,10 @@ const RESTORE_ENABLED=true;
 const RESTORE_TOL_DB=3;          // a band must be at least this far below the original to count as removed
 const ARTIFACT_ENABLED=true;      // also remove content that is in the output but not in the original
 const ARTIFACT_TOL_DB=0.5;       // any bin more than this far ABOVE the original is an artifact and is pulled down to the original
+const RESTORE_SIZES=[1,0.25];  // passes that add missing content back (no artifact removal)
 const CLEAN_SIZES=[1,0.5,0.25,1,0.5,0.25,1,0.5]; // pass frame sizes (x4096, doubled at >=96 kHz): long frames catch tonal artifacts, short frames catch clicks/transients
 const RESTORE_FLOOR=1e-6;        // ignore original content below this amplitude (about -120 dBFS), so dither/noise is not "restored"
-async function spectralPass(out,orig,rate,N,progress,st_){
+async function spectralPass(out,orig,rate,N,progress,st_,art){
  const nc=out.length,n=out[0].length;
  const H=N>>2,half=N>>1,tolPow=Math.pow(10,-RESTORE_TOL_DB/10),tolUp=Math.pow(10,ARTIFACT_TOL_DB/20),floorMag=RESTORE_FLOOR*N/4;
  const win=new Float64Array(N);for(let j=0;j<N;j++)win[j]=0.5-0.5*Math.cos(2*Math.PI*j/N);
@@ -1196,7 +1205,7 @@ async function spectralPass(out,orig,rate,N,progress,st_){
      const def=mo-my;let ux,uy;
      if(my>=0.1*mo){ux=Yr[k]/my;uy=Yi[k]/my}else{ux=Or[k]/mo;uy=Oi[k]/mo}
      r=def*ux;i=def*uy;0}
-    else if(ARTIFACT_ENABLED&&my>mo&&my>floorMag){
+    else if(art&&my>mo&&my>floorMag){
      if(my<=mo*tolUp)continue;                                 // within tolerance of the original: not an artifact
      const sc=(mo>floorMag?mo:0)/my-1;                         // pull this bin down to what the original has (nothing if the original is silent there)
      r=Yr[k]*sc;i=Yi[k]*sc;tot.art++}
@@ -1212,16 +1221,52 @@ async function spectralPass(out,orig,rate,N,progress,st_){
  st_.touched+=framesTouched;st_.frames+=framesTotal;
  return result}
 
-async function restoreAndCleanSpectrum(out,orig,rate,progress){
- if(!RESTORE_ENABLED||!orig||!orig.length||out[0].length<64)return out;
- const base=rate>=96000?8192:4096,st={touched:0,frames:0,tot:{art:0}},P=CLEAN_SIZES.length;
- let cur=out;
- for(let p=0;p<P;p++){
-  const N=Math.max(256,Math.round(base*CLEAN_SIZES[p]));
-  cur=await spectralPass(cur,orig,rate,N,q=>{if(progress)progress((p+q)/P)},st)}
+// Builds the two versions the artifact-volume slider blends between:
+//   R = rendered audio with only the MISSING content added back (artifacts left in),
+//   C = R with the artifacts (content that was never in the original) also pulled out.
+// R + (1 - volume) * (C - R) is the result at a given artifact volume: 100% = R, 0% = C.
+async function restoreAndCleanParts(out,orig,rate,progress){
+ if(!RESTORE_ENABLED||!orig||!orig.length||out[0].length<64)return {R:out,C:out};
+ const base=rate>=96000?8192:4096,stR={touched:0,frames:0,tot:{art:0}},stC={touched:0,frames:0,tot:{art:0}},
+  PR=RESTORE_SIZES.length,PC=ARTIFACT_ENABLED?CLEAN_SIZES.length:0,P=PR+PC,sz=m=>Math.max(256,Math.round(base*m));
+ let R=out;
+ for(let p=0;p<PR;p++)R=await spectralPass(R,orig,rate,sz(RESTORE_SIZES[p]),q=>{if(progress)progress((p+q)/P)},stR,false);
+ let C=R;
+ for(let p=0;p<PC;p++)C=await spectralPass(C,orig,rate,sz(CLEAN_SIZES[p]),q=>{if(progress)progress((PR+p+q)/P)},stC,true);
  if(progress)progress(1);
- log(`Spectral clean-up: ${P} passes; ${st.touched} of ${st.frames} analysis frames needed correction. Missing content (more than ${RESTORE_TOL_DB} dB down) was added back, and ${st.tot.art} bins louder than the original (by more than ${ARTIFACT_TOL_DB} dB) were pulled down to it${st.touched?'':' (audio unchanged)'}.`);
- return cur}
+ log(`Spectral clean-up: missing content (more than ${RESTORE_TOL_DB} dB down) was added back in ${stR.touched} of ${stR.frames} analysis frames; ${stC.tot.art} bins louder than the original (by more than ${ARTIFACT_TOL_DB} dB) were separated out as artifacts in ${PC} passes. Their volume is chosen next.`);
+ return {R,C}}
+// R + (1 - a) * (C - R), hard-limited at full scale, for samples [s,e) of every channel.
+function blendArtifactChunk(P,a,s,e){
+ const k=1-a;return P.R.map((r,c)=>{const cc=P.C[c],o=new Float32Array(e-s);
+  for(let i=s;i<e;i++){const v=r[i]+k*(cc[i]-r[i]);o[i-s]=v>1?1:v<-1?-1:v}return o})}
+// Second preview: same player, a static two-version engine, an artifact-volume slider, then Save.
+function chooseArtifactVolume(P,rate){
+ const nc=P.R.length,n=P.R[0].length,CHs=65536,nChunks=Math.max(1,Math.ceil(n/CHs));
+ let a=0.5;
+ const eng={n,nc,rate,CH:CHs,nChunks,render:async k=>{await new Promise(r=>setTimeout(r,0));const s=k*CHs,e=Math.min(n,s+CHs);return {s,len:e-s,ch:blendArtifactChunk(P,a,s,e)}}};
+ const card=$('acard'),mix=$('amix'),pl=$('apl'),seek=$('aseek'),tm=$('atime'),rd=$('aread'),go=$('ago');
+ const total=n/rate,fmt=t=>{t=Math.max(0,Math.floor(t));return Math.floor(t/60)+':'+String(t%60).padStart(2,'0')};
+ const upd=()=>{rd.innerHTML='<b>'+Math.round(a*100)+'%</b> artifact volume'};
+ let dragging=false,deb=null,timer=null,closed=false;
+ const player=makePreviewPlayer(eng,()=>{pl.textContent='▶ Play';draw()});
+ function draw(){const p=player.getPos();if(!dragging)seek.value=Math.round(p/n*1000);tm.textContent=fmt(p/rate)+' / '+fmt(total)}
+ mix.disabled=seek.disabled=pl.disabled=go.disabled=false;mix.value=Math.round(a*100);seek.value=0;pl.textContent='▶ Play';
+ upd();draw();card.classList.remove('hide');card.scrollIntoView({behavior:'smooth',block:'nearest'});
+ stat('Choose the artifact volume, then press Save.');$('fill').style.width='0%';
+ timer=setInterval(draw,100);
+ const cleanup=()=>{if(closed)return;closed=true;clearInterval(timer);clearTimeout(deb);player.destroy();card.classList.add('hide');abortAudio=null;
+  mix.oninput=pl.onclick=go.onclick=seek.oninput=seek.onchange=null};
+ pl.onclick=()=>{if(player.playing){player.pause();pl.textContent='▶ Play'}else{player.start(player.getPos());pl.textContent='❚❚ Pause'}};
+ seek.oninput=()=>{dragging=true;tm.textContent=fmt(+seek.value/1000*total)+' / '+fmt(total)};
+ seek.onchange=()=>{dragging=false;player.seek(+seek.value/1000*n)};
+ mix.oninput=()=>{a=+mix.value/100;upd();clearTimeout(deb);deb=setTimeout(()=>{if(player.playing)player.start(player.getPos())},150)};
+ return new Promise((resolve,reject)=>{
+  abortAudio=()=>{cleanup();reject(Error('cancelled'))};
+  go.onclick=async()=>{
+   go.disabled=mix.disabled=seek.disabled=pl.disabled=true;player.pause();clearInterval(timer);
+   log(`Artifact volume chosen: ${Math.round(a*100)}%.`);
+   try{const out=blendArtifactChunk(P,a,0,n);cleanup();resolve(out)}catch(e){cleanup();reject(e)}}})}
 
 // Shows the preview player with the depth slider, waits for GO!, then renders the final audio.
 // orig = array of channels of the ORIGINAL source audio, already at this same sample rate: when given, any frequency
@@ -1254,8 +1299,11 @@ async function chooseBlend(dry,wet,rate,bits,am,orig=null){
    log(`Depth chosen: ${v}%.`);
    try{
     let ch=await eng.renderAll(p=>{$('fill').style.width=(p*100).toFixed(1)+'%';stat('Finalizing your mix'+(am&&am.prof?' and applying the final mask':'')+'... '+Math.round(p*100)+'%')});
-    if(orig&&RESTORE_ENABLED)ch=await restoreAndCleanSpectrum(ch,orig,rate,p=>{$('fill').style.width=(p*100).toFixed(1)+'%';stat('Restoring missing content and removing artifacts... '+Math.round(p*100)+'%')});
-    cleanup();resolve(ch)}
+    if(orig&&RESTORE_ENABLED){
+     const P=await restoreAndCleanParts(ch,orig,rate,p=>{$('fill').style.width=(p*100).toFixed(1)+'%';stat('Restoring missing content and separating artifacts... '+Math.round(p*100)+'%')});
+     cleanup();ch=await chooseArtifactVolume(P,rate)}
+    else cleanup();
+    resolve(ch)}
    catch(e){cleanup();reject(e)}}})}
 
 function enhRms(chs){let s=0,n=0;for(const d of chs){for(let i=0;i<d.length;i++)s+=d[i]*d[i];n+=d.length}return Math.sqrt(s/(n||1))||1}
@@ -1730,7 +1778,7 @@ async function buildEnhancedAudio(mp,info,a,base){
  log('Pass 2 of 2: using the pass 1 result as the input.');
  const parts=await enhanceWav(makeWav(first1.ch,first1.rate,wBits),AM,{parts:true});
  const out={rate:parts.rate};
- // The samples the preview played, plus the final spectral restoration (missing content added back from the original) applied after GO!.
+ // The samples the preview played, plus the final spectral restoration (missing content added back from the original); the artifact volume is chosen in a second preview after GO!.
  const origCh=src.sampleRate===parts.rate?src.channels:enhResample(src.channels,src.sampleRate,parts.rate);
  out.ch=await chooseBlend(parts.dry,parts.wet,parts.rate,parts.bits,AM,origCh);
  const pick=await pickAudioEnc(nc,out.rate);

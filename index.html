@@ -95,12 +95,12 @@ footer{margin-top:28px;color:var(--mut);font-size:13px;text-align:center}
 <div class="mixlbl"><span>0% &middot; no effect<br>less depth</span><span>100% &middot; maximum<br>more depth</span></div>
 <p class="help" id="bread"></p></div>
 <div class="actions"><button class="main" id="bgo" type="button">GO!</button></div></section>
-<section class="card hide" id="acard"><h2>Set the artifact volume</h2>
-<p class="help" style="margin:0 0 14px">The finished sound has been compared with your original. Frequency content that was missing has been put back, and everything that was never in the original (artifacts) has been separated out. This slider sets how loudly those artifacts are blended back in with the processed sound. At 0% they are fully removed (closest to the original); at 100% they are fully back (the full processed character). Listen, then press Save.</p>
+<section class="card hide" id="acard"><h2>Blend the smoothed mask</h2>
+<p class="help" style="margin:0 0 14px">Your processed result (at the depth you chose) and the smoothed-mask output from the reference version (the preview's smoothed magnitude applied inside the SPECIAL stage, then one more depth layer at the same depth) have both been rendered. This slider blends between them: at 0% you hear this page's processed result, at 100% the smoothed-mask output. Listen, then press Save.</p>
 <div class="player"><button class="ghost" id="apl" type="button">&#9654; Play</button><input id="aseek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="atime">0:00 / 0:00</span></div>
-<div class="field"><label class="lbl" for="amix">Artifact volume</label>
-<input id="amix" type="range" min="0" max="100" step="1" value="50" aria-label="Artifact volume">
-<div class="mixlbl"><span>0% &middot; artifacts removed<br>sounds like the original</span><span></span><span>100% &middot; artifacts back<br>full processed sound</span></div>
+<div class="field"><label class="lbl" for="amix">Blend</label>
+<input id="amix" type="range" min="0" max="100" step="1" value="50" aria-label="Blend">
+<div class="mixlbl"><span>0% &middot; processed result<br>(this page)</span><span></span><span>100% &middot; smoothed mask<br>(reference output)</span></div>
 <p class="help" id="aread"></p></div>
 <div class="actions"><button class="main" id="ago" type="button">Save</button></div></section>
 </div>
@@ -901,7 +901,7 @@ function spFft(re,im,inv){if((re.length&(re.length-1))===0)eqFft(re,im,inv);else
 // Two real channels in one complex FFT: spectrum of channel c at bin k (nk = mirrored bin).
 function spBin(zr,zi,k,nk,c){
  return c===0?[(zr[k]+zr[nk])/2,(zi[k]-zi[nk])/2]:[(zi[k]+zi[nk])/2,-(zr[k]-zr[nk])/2]}
-function specialRender(span,lo,s,len,dry,nTot,rate,prof,B,follow){
+function specialRender(span,lo,s,len,dry,nTot,rate,prof,B,follow,target){
  const nc=span.length,U=spFactor(rate),N=len*U,e=s+len,profMax=prof.length>1?prof.length-1:0,tot=nTot*U;
  if(len<16||nc>2){return span.map(x=>Float32Array.from(x.subarray(s-lo,e-lo)))}
  // 1) upsample to the working rate (32-bit float)
@@ -917,6 +917,58 @@ function specialRender(span,lo,s,len,dry,nTot,rate,prof,B,follow){
    const mv=prof[i1]*(1-lp)+prof[i2]*lp;
    for(let c=0;c<nc;c++){acc+=mv;if(ii>=SMOOTH_WIN)acc-=mv;
     const sm=acc/Math.min(ii+1,SMOOTH_WIN);Pm[c][f]=F[c][f]*Math.min(Math.max(0,sm),ATTENUATION);ii++}}}
+
+  // Smoothed exact-magnitude mask, framed. On short overlapping Hann frames (about 20 ms) the oversampled re-panned +
+  // profile-masked signal is moved toward the magnitude spectrum of the target (the preview), keeping its own phase.
+  // The gain is not taken bin by bin (that is noisy and can null or blow up single bins): it is the ratio of target power to
+  // signal power summed over a small neighbourhood of bins and frames, so the energy of each region is handed over as a whole,
+  // and it is kept between MASK_GAIN_MIN and MASK_GAIN_MAX so no bin is ever silenced or exploded. Every bin of the signal
+  // stays in the output, scaled; nothing is created from zero. Each frame is rendered down to the file rate (bins up to the
+  // file's Nyquist, scaled by 1/U) and overlap-added; gains only act inside the frame they were measured in, so nothing lands
+  // at the wrong time.
+  if(target){
+   let Nf=256;while(Nf*2<=rate*MASK_FRAME_SEC)Nf*=2;
+   const M=Nf*U,H=Nf>>2,half=Nf>>1,K=half+1,win=new Float64Array(Nf),winU=new Float64Array(M);
+   for(let j=0;j<Nf;j++)win[j]=0.5-0.5*Math.cos(2*Math.PI*j/Nf);
+   for(let j=0;j<M;j++)winU[j]=0.5-0.5*Math.cos(2*Math.PI*j/M);
+   const xr=new Float64Array(M),xi=new Float64Array(M),tr=new Float64Array(Nf),ti=new Float64Array(Nf),zr=new Float64Array(Nf),zi=new Float64Array(Nf);
+   const f0=Math.floor((0-Nf)/H)+1,f1=Math.floor((len-1)/H),F=f1-f0+1;
+   // pass 1: complex spectrum of the signal and power of signal / target, for every frame, bin and channel
+   const Sre=[],Sim=[],Pp=[],Tp=[];
+   for(let c=0;c<nc;c++){Sre.push(new Float64Array(F*K));Sim.push(new Float64Array(F*K));Pp.push(new Float64Array(F*K));Tp.push(new Float64Array(F*K))}
+   for(let q=0;q<F;q++){
+    const st=(f0+q)*H,su=st*U;
+    for(let j=0;j<M;j++){const g=su+j,ok=g>=0&&g<N;xr[j]=ok?Pm[0][g]*winU[j]:0;xi[j]=ok&&nc>1?Pm[1][g]*winU[j]:0}
+    for(let j=0;j<Nf;j++){const g=st+j,ok=g>=0&&g<len;tr[j]=ok?target[0][g]*win[j]:0;ti[j]=ok&&nc>1?target[1][g]*win[j]:0}
+    eqFft(xr,xi,false);eqFft(tr,ti,false);
+    for(let k=0;k<=half;k++){
+     const nk=k===0?0:M-k,tk=k===0?0:Nf-k,o=q*K+k;
+     for(let c=0;c<nc;c++){
+      const [pre,pim]=spBin(xr,xi,k,nk,c),[tre,tim]=spBin(tr,ti,k,tk,c),mt=Math.hypot(tre,tim)*U;   // *U: the oversampled spectrum is U times larger
+      Sre[c][o]=pre;Sim[c][o]=pim;Pp[c][o]=pre*pre+pim*pim;Tp[c][o]=mt*mt}}}
+   // pass 2: smooth the power over +/-MASK_SMOOTH_FRAMES frames (triangular) and a band of bins, then gain, render down, overlap-add
+   const TW=MASK_SMOOTH_FRAMES,acc=[];for(let c=0;c<nc;c++)acc.push(new Float64Array(len));
+   const cp=new Float64Array(K+1),ct=new Float64Array(K+1);
+   for(let q=0;q<F;q++){
+    const st=(f0+q)*H,d=new Float64Array(4*K);
+    for(let c=0;c<nc;c++){
+     cp[0]=ct[0]=0;
+     for(let k=0;k<K;k++){let sp=0,sT=0;
+      for(let t=-TW;t<=TW;t++){const r=q+t;if(r<0||r>=F)continue;const w=TW+1-Math.abs(t);sp+=w*Pp[c][r*K+k];sT+=w*Tp[c][r*K+k]}
+      cp[k+1]=cp[k]+sp;ct[k+1]=ct[k]+sT}
+     for(let k=0;k<K;k++){
+      const hw=MASK_SMOOTH_FRAC>0||MASK_SMOOTH_MIN_BINS>0?Math.max(MASK_SMOOTH_MIN_BINS,Math.round(k*MASK_SMOOTH_FRAC)):0,a=Math.max(0,k-hw),b=Math.min(half,k+hw)+1;
+      let g=Math.sqrt(((ct[b]-ct[a])+1e-12)/((cp[b]-cp[a])+1e-12));g=g<MASK_GAIN_MIN?MASK_GAIN_MIN:g>MASK_GAIN_MAX?MASK_GAIN_MAX:g;
+      const o=q*K+k;d[4*k+2*c]=Sre[c][o]*g/U;d[4*k+2*c+1]=Sim[c][o]*g/U}}   // /U = render-down scale
+    for(let k=0;k<=half;k++){
+     const dl=d[4*k],dli=d[4*k+1],dr=d[4*k+2],dri=d[4*k+3];
+     if(k===0||k===half){zr[k]=dl;zi[k]=dr}
+     else{zr[k]=dl-dri;zi[k]=dli+dr;zr[Nf-k]=dl+dri;zi[Nf-k]=-dli+dr}}
+    eqFft(zr,zi,true);
+    for(let j=0;j<Nf;j++){const g=st+j;if(g>=0&&g<len){acc[0][g]+=zr[j]*win[j];if(nc>1)acc[1][g]+=zi[j]*win[j]}}}
+   const out=[];
+   for(let c=0;c<nc;c++){const x=new Float32Array(len);for(let i=0;i<len;i++){const v=acc[c][i]/1.5;x[i]=v>1?1:v<-1?-1:v}out.push(x)}
+   return out}
  // 4) match EQ on the whole oversampled chunk (L and R packed into one complex FFT)
  const fr=new Float64Array(N),fi=new Float64Array(N),zr=new Float64Array(N),zi=new Float64Array(N);
  for(let j=0;j<N;j++){fr[j]=F[0][j];zr[j]=Pm[0][j];if(nc>1){fi[j]=F[1][j];zi[j]=Pm[1][j]}}
@@ -1004,12 +1056,16 @@ function makeBlendEngine(dry,wet,rate,bits,am,opts={}){
     const sp=Array.from({length:nc},()=>new Float32Array(m));
     for(let i=0;i<m;i++){if(nc===1)sp[0][i]=cl(bM[i]);else{sp[0][i]=cl(bM[i]+bS[i]);sp[1][i]=cl(bM[i]-bS[i])}}
     const s2=Math.max(0,Math.floor((s-SPX)/Bb)*Bb),e2=Math.min(n,s2+65536);
-    const r2=specialRender(sp,lo,s2,e2-s2,dry,n,rate,prof,B,d>0);
+    const r2=specialRender(sp,lo,s2,e2-s2,dry,n,rate,prof,B,d>0,opts.maskTarget?opts.maskTarget(s2,e2):null);
     for(let c=0;c<nc;c++)out[c].set(r2[c].subarray(s-s2,s-s2+len))}
   }else{
    for(let c=0;c<nc;c++)for(let i=0;i<len;i++)out[c][i]=cl(eq[c][i])}
-  // 3) final mask
-  if(prof){
+  // 3) final mask (skipped with an exact mask target: the special stage output already has exactly the target magnitude)
+  if(opts.maskTarget&&spOn){
+   const od=outDiv,top=(od-1)/od;
+   for(let c=0;c<nc;c++)for(let i=0;i<len;i++){const v=out[c][i];
+    out[c][i]=isInt?Math.max(-1,Math.min(top,Math.round(v*od)/od)):Math.fround(v<-1?-1:v>1?1:v)}
+  }else if(prof){
    const il=new Float64Array(len*nc);
    for(let i=0;i<len;i++)for(let c=0;c<nc;c++){const x=out[c][i];il[i*nc+c]=isInt?Math.round(x*maxVal)/maxVal:Math.fround(x)}
    const pr=maskChunkFloats(il,nc,s,n,prof);
@@ -1111,7 +1167,9 @@ function makePreviewPlayer(eng,onEnd){
 // at the depth, match EQ, mid/side loudness match, final mask; no special stage). One depth value drives both stages.
 // Everything is rendered on demand in chunks, so preview and export hear the same samples.
 function makeTwoStageEngine(dry,wet,rate,bits,am){
- const e1=makeBlendEngine(dry,wet,rate,bits,am);
+ return makeLayerEngine(makeBlendEngine(dry,wet,rate,bits,am),rate,bits,am,'Depth stage 2: one more layer of the reference depth processing, applied to the preview result (same depth control).')}
+// One reference depth layer on top of any engine e1 (needs nc,n,CH,nChunks,renderSync,setW).
+function makeLayerEngine(e1,rate,bits,am,msg,sep){
  const nc=e1.nc,n=e1.n,G=CHUNK_FRAMES,nG=Math.max(1,Math.ceil(n/G));
  const Y=Array.from({length:nc},()=>new Float32Array(n)),W2=Array.from({length:nc},()=>new Float32Array(n));
  const okY=new Uint8Array(e1.nChunks),okW=new Uint8Array(nG);
@@ -1148,130 +1206,63 @@ function makeTwoStageEngine(dry,wet,rate,bits,am){
   sg2=Array.from(d,v=>v<0?-1:1);
   if(sg2.some(v=>v<0))log('Phase check (stage 2): the processed audio was inverted against its input on some channels; polarity corrected before applying the flip.');
   return sg2}
+ let wc=-1,wd=0;
  const e2=makeBlendEngine(Y,W2,rate,bits,am,{noSpecial:true,ensure,sg:SG});
- log('Depth stage 2: one more layer of the reference depth processing, applied to the preview result (same depth control).');
+ log(msg);
  return {n,nc,rate,CH:e2.CH,nChunks:e2.nChunks,renderSync:e2.renderSync,
   get w(){return e2.w},
-  setW(v){if(v===e2.w)return;e1.setW(v);okY.fill(0);okW.fill(0);sg2=null;e2.setW(v)},
+  setW(v){
+   if(sep){if(v===wc)return;wc=v;e1.setW(v);okY.fill(0);okW.fill(0);sg2=null;e2.setW(-1);e2.setW(wd);return}
+   if(v===e2.w)return;e1.setW(v);okY.fill(0);okW.fill(0);sg2=null;e2.setW(v)},
+  setD(v){wd=v;e2.setW(v)},
   render:e2.render,renderAll:e2.renderAll}}
 
-// ---------- Final spectral restoration and artifact removal ----------
-// Runs on the fully rendered audio, right before it is written or encoded. Short-time spectrum comparison against the
-// ORIGINAL source audio (Hann, 75% overlap, frame grid anchored at sample 0). In every frame, each frequency band
-// (about 1/3 octave wide, same band shape as the match EQ) whose energy ended up more than RESTORE_TOL_DB below the
-// original's is treated as "removed". In those bands, every bin that is quieter than the original's has the missing
-// amount added back: the output's own phase is kept where the output still has real content in that bin, the original's
-// phase is used where the bin was emptied. The opposite case is handled the same way: a band whose energy ended up more
-// than ARTIFACT_TOL_DB ABOVE the original's holds artifacts (content that was never in the source: ringing, aliasing,
-// added tones, noise bursts), and in it every bin louder than the original is pulled down to the original's level (to
-// zero where the original is silent). Only these differences are overlap-added onto the output, so every band that was
-// neither missing nor polluted is left bit-for-bit untouched.
-const RESTORE_ENABLED=true;
-const RESTORE_TOL_DB=3;          // a band must be at least this far below the original to count as removed
-const ARTIFACT_ENABLED=true;      // also remove content that is in the output but not in the original
-const ARTIFACT_TOL_DB=0.5;       // any bin more than this far ABOVE the original is an artifact and is pulled down to the original
-const RESTORE_SIZES=[1,0.25];  // passes that add missing content back (no artifact removal)
-const CLEAN_SIZES=[1,0.5,0.25,1,0.5,0.25,1,0.5]; // pass frame sizes (x4096, doubled at >=96 kHz): long frames catch tonal artifacts, short frames catch clicks/transients
-const RESTORE_FLOOR=1e-6;        // ignore original content below this amplitude (about -120 dBFS), so dither/noise is not "restored"
-async function spectralPass(out,orig,rate,N,progress,st_,art){
- const nc=out.length,n=out[0].length;
- const H=N>>2,half=N>>1,tolPow=Math.pow(10,-RESTORE_TOL_DB/10),tolUp=Math.pow(10,ARTIFACT_TOL_DB/20),floorMag=RESTORE_FLOOR*N/4;
- const win=new Float64Array(N);for(let j=0;j<N;j++)win[j]=0.5-0.5*Math.cos(2*Math.PI*j/N);
- const zr=new Float64Array(N),zi=new Float64Array(N),dr=new Float64Array(N),di=new Float64Array(N);
- const Yr=new Float64Array(half+1),Yi=new Float64Array(half+1),Or=new Float64Array(half+1),Oi=new Float64Array(half+1);
- const py=new Float64Array(half+2),po=new Float64Array(half+2);
- const fit=x=>{if(x.length===n)return x;const z=new Float32Array(n);z.set(x.subarray(0,Math.min(n,x.length)));return z};
- const result=[];const {tot}=st_;let framesTouched=0,framesTotal=0;
- for(let c=0;c<nc;c++){
-  const y=out[c],o=fit(orig[Math.min(c,orig.length-1)]),acc=new Float64Array(n);
-  const f1=Math.floor((n-1)/H);let lastYield=performance.now();
-  for(let f=-3;f<=f1;f++){
-   if(cancel)throw Error('cancelled');
-   const st=f*H;framesTotal++;
-   for(let j=0;j<N;j++){const g=st+j,inr=g>=0&&g<n,w=win[j];zr[j]=inr?y[g]*w:0;zi[j]=inr?o[g]*w:0}
-   eqFft(zr,zi,false);
-   py[0]=po[0]=0;
-   for(let k=0;k<=half;k++){const nk=k===0?0:N-k,a=zr[k],b=zi[k],cc=zr[nk],d=zi[nk];
-    const yR=(a+cc)*0.5,yI=(b-d)*0.5,oR=(b+d)*0.5,oI=-(a-cc)*0.5;
-    Yr[k]=yR;Yi[k]=yI;Or[k]=oR;Oi[k]=oI;py[k+1]=py[k]+yR*yR+yI*yI;po[k+1]=po[k]+oR*oR+oI*oI}
-   dr.fill(0);di.fill(0);let any=false;
-   for(let k=0;k<=half;k++){
-    const mo=Math.hypot(Or[k],Oi[k]),my=Math.hypot(Yr[k],Yi[k]);
-    const hw=Math.max(2,Math.round(k*0.116)),a=Math.max(0,k-hw),b=Math.min(half,k+hw)+1;
-    const bo=po[b]-po[a],bp=py[b]-py[a],fl=floorMag*floorMag*(b-a);
-    let r,i;
-    if(mo>my&&mo>floorMag){
-     if(!(bo>fl&&bp<bo*tolPow))continue;                       // this band is not missing
-     const def=mo-my;let ux,uy;
-     if(my>=0.1*mo){ux=Yr[k]/my;uy=Yi[k]/my}else{ux=Or[k]/mo;uy=Oi[k]/mo}
-     r=def*ux;i=def*uy;0}
-    else if(art&&my>mo&&my>floorMag){
-     if(my<=mo*tolUp)continue;                                 // within tolerance of the original: not an artifact
-     const sc=(mo>floorMag?mo:0)/my-1;                         // pull this bin down to what the original has (nothing if the original is silent there)
-     r=Yr[k]*sc;i=Yi[k]*sc;tot.art++}
-    else continue;
-    if(k===0||k===half){dr[k]=r}                                  // DC and Nyquist are purely real
-    else{dr[k]=r;di[k]=i;dr[N-k]=r;di[N-k]=-i}
-    any=true}
-   if(any){framesTouched++;eqFft(dr,di,true);for(let j=0;j<N;j++){const g=st+j;if(g>=0&&g<n)acc[g]+=dr[j]*win[j]}}
-   if(performance.now()-lastYield>40){lastYield=performance.now();if(progress)progress((c+(f+3)/(f1+4))/nc);await new Promise(r=>setTimeout(r,0))}}
-  const res=new Float32Array(n);
-  for(let i=0;i<n;i++){const v=y[i]+acc[i]/1.5;res[i]=v>1?1:v<-1?-1:v}
-  result.push(res)}
- st_.touched+=framesTouched;st_.frames+=framesTotal;
- return result}
 
-// Builds the two versions the artifact-volume slider blends between:
-//   R = rendered audio with only the MISSING content added back (artifacts left in),
-//   C = R with the artifacts (content that was never in the original) also pulled out.
-// R + (1 - volume) * (C - R) is the result at a given artifact volume: 100% = R, 0% = C.
-async function restoreAndCleanParts(out,orig,rate,progress){
- if(!RESTORE_ENABLED||!orig||!orig.length||out[0].length<64)return {R:out,C:out};
- const base=rate>=96000?8192:4096,stR={touched:0,frames:0,tot:{art:0}},stC={touched:0,frames:0,tot:{art:0}},
-  PR=RESTORE_SIZES.length,PC=ARTIFACT_ENABLED?CLEAN_SIZES.length:0,P=PR+PC,sz=m=>Math.max(256,Math.round(base*m));
- let R=out;
- for(let p=0;p<PR;p++)R=await spectralPass(R,orig,rate,sz(RESTORE_SIZES[p]),q=>{if(progress)progress((p+q)/P)},stR,false);
- let C=R;
- for(let p=0;p<PC;p++)C=await spectralPass(C,orig,rate,sz(CLEAN_SIZES[p]),q=>{if(progress)progress((PR+p+q)/P)},stC,true);
- if(progress)progress(1);
- log(`Spectral clean-up: missing content (more than ${RESTORE_TOL_DB} dB down) was added back in ${stR.touched} of ${stR.frames} analysis frames; ${stC.tot.art} bins louder than the original (by more than ${ARTIFACT_TOL_DB} dB) were separated out as artifacts in ${PC} passes. Their volume is chosen next.`);
- return {R,C}}
-// R + (1 - a) * (C - R), hard-limited at full scale, for samples [s,e) of every channel.
-function blendArtifactChunk(P,a,s,e){
- const k=1-a;return P.R.map((r,c)=>{const cc=P.C[c],o=new Float32Array(e-s);
-  for(let i=s;i<e;i++){const v=r[i]+k*(cc[i]-r[i]);o[i-s]=v>1?1:v<-1?-1:v}return o})}
-// Second preview: same player, a static two-version engine, an artifact-volume slider, then Save.
-function chooseArtifactVolume(P,rate){
- const nc=P.R.length,n=P.R[0].length,CHs=65536,nChunks=Math.max(1,Math.ceil(n/CHs));
- let a=0.5;
- const eng={n,nc,rate,CH:CHs,nChunks,render:async k=>{await new Promise(r=>setTimeout(r,0));const s=k*CHs,e=Math.min(n,s+CHs);return {s,len:e-s,ch:blendArtifactChunk(P,a,s,e)}}};
- const card=$('acard'),mix=$('amix'),pl=$('apl'),seek=$('aseek'),tm=$('atime'),rd=$('aread'),go=$('ago');
- const total=n/rate,fmt=t=>{t=Math.max(0,Math.floor(t));return Math.floor(t/60)+':'+String(t%60).padStart(2,'0')};
- const upd=()=>{rd.innerHTML='<b>'+Math.round(a*100)+'%</b> artifact volume'};
- let dragging=false,deb=null,timer=null,closed=false;
- const player=makePreviewPlayer(eng,()=>{pl.textContent='▶ Play';draw()});
- function draw(){const p=player.getPos();if(!dragging)seek.value=Math.round(p/n*1000);tm.textContent=fmt(p/rate)+' / '+fmt(total)}
- mix.disabled=seek.disabled=pl.disabled=go.disabled=false;mix.value=Math.round(a*100);seek.value=0;pl.textContent='▶ Play';
- upd();draw();card.classList.remove('hide');card.scrollIntoView({behavior:'smooth',block:'nearest'});
- stat('Choose the artifact volume, then press Save.');$('fill').style.width='0%';
- timer=setInterval(draw,100);
- const cleanup=()=>{if(closed)return;closed=true;clearInterval(timer);clearTimeout(deb);player.destroy();card.classList.add('hide');abortAudio=null;
-  mix.oninput=pl.onclick=go.onclick=seek.oninput=seek.onchange=null};
- pl.onclick=()=>{if(player.playing){player.pause();pl.textContent='▶ Play'}else{player.start(player.getPos());pl.textContent='❚❚ Pause'}};
- seek.oninput=()=>{dragging=true;tm.textContent=fmt(+seek.value/1000*total)+' / '+fmt(total)};
- seek.onchange=()=>{dragging=false;player.seek(+seek.value/1000*n)};
- mix.oninput=()=>{a=+mix.value/100;upd();clearTimeout(deb);deb=setTimeout(()=>{if(player.playing)player.start(player.getPos())},150)};
- return new Promise((resolve,reject)=>{
-  abortAudio=()=>{cleanup();reject(Error('cancelled'))};
-  go.onclick=async()=>{
-   go.disabled=mix.disabled=seek.disabled=pl.disabled=true;player.pause();clearInterval(timer);
-   log(`Artifact volume chosen: ${Math.round(a*100)}%.`);
-   try{const out=blendArtifactChunk(P,a,0,n);cleanup();resolve(out)}catch(e){cleanup();reject(e)}}})}
+// ---------- Exact preview mask applied to the oversampled re-panned + masked signal ----------
+// Mask source: the audio this page's normal preview plays (two-stage engine: SPECIAL stage + second depth layer).
+// Applied to: the signal inside the SPECIAL stage after the stereo re-panner and the profile mask, at 384 kHz or higher in
+// 32-bit float. The mask is smoothed (see the MASK_ constants): on short overlapping frames (about 20 ms) the magnitude of that signal is moved to the smoothed magnitude of the
+// preview (no band smoothing, no level restore, no loudness follower, no final mask afterwards), and its own phase is kept.
+// It is rendered down to the file rate with the bins up to the file's Nyquist, the same way the SPECIAL stage does.
+const MASK_FRAME_SEC=0.025;
+const MASK_SMOOTH_FRAC=0.03;      // band half-width as a fraction of the bin index (~1/12 octave); 0 together with the next two = unsmoothed per-bin mask
+const MASK_SMOOTH_MIN_BINS=2;     // but at least this many bins either side
+const MASK_SMOOTH_FRAMES=2;       // frames either side (triangular), 75% overlapping frames
+const MASK_GAIN_MIN=0.03,MASK_GAIN_MAX=30;   // about -30 / +30 dB: no bin is silenced or exploded   // mask frame length limit (rounded down to a power of two of samples): shorter = tighter timing, longer = finer frequency detail
+function makeMaskedEngine(dry,wet,rate,bits,am){
+ const eP=makeTwoStageEngine(dry,wet,rate,bits,am);                     // the normal preview: source of the mask
+ const nc=eP.nc,n=eP.n,G0=eP.CH,can=!!(am&&am.prof&&SPECIAL_ENABLED&&nc<=2);
+ const cP=new Map(),cache=new Map();
+ const get=(k)=>{let c=cP.get(k);if(c)cP.delete(k);else c=eP.renderSync(k);cP.set(k,c);if(cP.size>8)cP.delete(cP.keys().next().value);return c};
+ function target(a,b){const len=b-a,out=Array.from({length:nc},()=>new Float32Array(len));
+  for(let k=Math.floor(a/G0);k<=Math.floor((b-1)/G0)&&k<eP.nChunks;k++){const c=get(k),x0=Math.max(a,c.s),x1=Math.min(b,c.s+c.len);
+   for(let ch=0;ch<nc;ch++)out[ch].set(c.ch[ch].subarray(x0-c.s,x1-c.s),x0-a)}
+  return out}
+ const eM=can?makeBlendEngine(dry,wet,rate,bits,am,{maskTarget:target}):null;
+ const CH=eM?eM.CH:G0,nChunks=eM?eM.nChunks:eP.nChunks;
+ const on=can;   // always on; only unavailable when it cannot run at all
+ log(can?`Mask: the preview's smoothed magnitude is applied to the re-panned, profile-masked signal at ${rate*spFactor(rate)} Hz, 32-bit float.`:'Exact mask is unavailable here (needs the sound profile and 1 or 2 channels); the normal preview is used.');
+ function renderSync(k){
+  if(on)return eM.renderSync(k);
+  const s=k*CH,e=Math.min(n,s+CH);return {s,len:e-s,ch:target(s,e)}}
+ return {n,nc,rate,CH,nChunks,renderSync,can,
+  get w(){return eP.w},
+  get mask(){return on},
+  setW(v){if(v===eP.w)return;eP.setW(v);if(eM)eM.setW(v);cP.clear();cache.clear()},
+  async render(k){
+   await new Promise(r=>setTimeout(r,0));
+   if(cache.has(k))return cache.get(k);
+   const c=renderSync(k);cache.set(k,c);if(cache.size>8)cache.delete(cache.keys().next().value);return c},
+  async renderAll(progress){
+   const out=Array.from({length:nc},()=>new Float32Array(n));
+   for(let k=0;k<nChunks;k++){
+    if(cancel)throw Error('cancelled');
+    const c=renderSync(k);for(let ch=0;ch<nc;ch++)out[ch].set(c.ch[ch],c.s);
+    progress((k+1)/nChunks);await new Promise(r=>setTimeout(r,0))}
+   return out}}}
 
-// Shows the preview player with the depth slider, waits for GO!, then renders the final audio.
-// orig = array of channels of the ORIGINAL source audio, already at this same sample rate: when given, any frequency
-// content that is missing from the rendered result is restored from it as the very last step.
-async function chooseBlend(dry,wet,rate,bits,am,orig=null){
+// Shows the preview player with the depth slider, waits for GO!, then renders the final audio and opens the blend stage.
+async function chooseBlend(dry,wet,rate,bits,am){
  const eng=makeTwoStageEngine(dry,wet,rate,bits,am);
  const card=$('blendcard'),mix=$('bmix'),pl=$('bpl'),seek=$('bseek'),tm=$('btime'),rd=$('bread'),go=$('bgo');
  const total=eng.n/rate,fmt=s=>{s=Math.max(0,Math.floor(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};
@@ -1298,13 +1289,50 @@ async function chooseBlend(dry,wet,rate,bits,am,orig=null){
    const v=+mix.value;go.disabled=mix.disabled=seek.disabled=pl.disabled=true;player.pause();clearInterval(timer);
    log(`Depth chosen: ${v}%.`);
    try{
-    let ch=await eng.renderAll(p=>{$('fill').style.width=(p*100).toFixed(1)+'%';stat('Finalizing your mix'+(am&&am.prof?' and applying the final mask':'')+'... '+Math.round(p*100)+'%')});
-    if(orig&&RESTORE_ENABLED){
-     const P=await restoreAndCleanParts(ch,orig,rate,p=>{$('fill').style.width=(p*100).toFixed(1)+'%';stat('Restoring missing content and separating artifacts... '+Math.round(p*100)+'%')});
-     cleanup();ch=await chooseArtifactVolume(P,rate)}
-    else cleanup();
-    resolve(ch)}
+    const A=await eng.renderAll(p=>{$('fill').style.width=(p*100).toFixed(1)+'%';stat('Finalizing your mix'+(am&&am.prof?' and applying the final mask':'')+'... '+Math.round(p*100)+'%')});
+    cleanup();
+    resolve(await chooseRefBlend(A,dry,wet,rate,bits,am,tOf(v)))}
    catch(e){cleanup();reject(e)}}})}
+
+// ---------- Blend stage: processed result (this page) <-> smoothed-mask output (indexREF.html) ----------
+// A = the audio rendered above at the chosen depth (this page's processed result).
+// B = the indexREF.html output at the same depth: the preview's smoothed magnitude mask applied inside the SPECIAL stage,
+//     then one more reference depth layer, driven by the same depth value.
+// Result = A + b * (B - A): 0% = this page's processed result, 100% = the smoothed-mask output, hard-limited at full scale.
+function blendTwoChunk(A,B,b,s,e){
+ const k=1-b;return A.map((x,c)=>{const y=B[c],o=new Float32Array(e-s);
+  for(let i=s;i<e;i++){const v=k*x[i]+b*y[i];o[i-s]=v>1?1:v<-1?-1:v}return o})}
+async function chooseRefBlend(A,dry,wet,rate,bits,am,w){
+ const eM=makeMaskedEngine(dry,wet,rate,bits,am);
+ if(!eM.can){log('Smoothed-mask output is unavailable here (needs the sound profile and 1 or 2 channels); keeping the processed result.');return A}
+ const eR=makeLayerEngine(eM,rate,bits,am,'Smoothed-mask output: the masked result is run through the reference depth processing one more time (same depth control).');
+ eR.setW(w);
+ const B=await eR.renderAll(p=>{$('fill').style.width=(p*100).toFixed(1)+'%';stat('Rendering the smoothed-mask version... '+Math.round(p*100)+'%')});
+ const nc=A.length,n=A[0].length,CHs=65536,nChunks=Math.max(1,Math.ceil(n/CHs));
+ let b=0.5;
+ const eng={n,nc,rate,CH:CHs,nChunks,render:async k=>{await new Promise(r=>setTimeout(r,0));const s=k*CHs,e=Math.min(n,s+CHs);return {s,len:e-s,ch:blendTwoChunk(A,B,b,s,e)}}};
+ const card=$('acard'),mix=$('amix'),pl=$('apl'),seek=$('aseek'),tm=$('atime'),rd=$('aread'),go=$('ago');
+ const total=n/rate,fmt=t=>{t=Math.max(0,Math.floor(t));return Math.floor(t/60)+':'+String(t%60).padStart(2,'0')};
+ const upd=()=>{rd.innerHTML='<b>'+Math.round(b*100)+'%</b> smoothed-mask output &middot; <b>'+Math.round((1-b)*100)+'%</b> processed result'};
+ let dragging=false,deb=null,timer=null,closed=false;
+ const player=makePreviewPlayer(eng,()=>{pl.textContent='▶ Play';draw()});
+ function draw(){const p=player.getPos();if(!dragging)seek.value=Math.round(p/n*1000);tm.textContent=fmt(p/rate)+' / '+fmt(total)}
+ mix.disabled=seek.disabled=pl.disabled=go.disabled=false;mix.value=Math.round(b*100);seek.value=0;pl.textContent='▶ Play';
+ upd();draw();card.classList.remove('hide');card.scrollIntoView({behavior:'smooth',block:'nearest'});
+ stat('Choose the blend, then press Save.');$('fill').style.width='0%';
+ timer=setInterval(draw,100);
+ const cleanup=()=>{if(closed)return;closed=true;clearInterval(timer);clearTimeout(deb);player.destroy();card.classList.add('hide');abortAudio=null;
+  mix.oninput=pl.onclick=go.onclick=seek.oninput=seek.onchange=null};
+ pl.onclick=()=>{if(player.playing){player.pause();pl.textContent='▶ Play'}else{player.start(player.getPos());pl.textContent='❚❚ Pause'}};
+ seek.oninput=()=>{dragging=true;tm.textContent=fmt(+seek.value/1000*total)+' / '+fmt(total)};
+ seek.onchange=()=>{dragging=false;player.seek(+seek.value/1000*n)};
+ mix.oninput=()=>{b=+mix.value/100;upd();clearTimeout(deb);deb=setTimeout(()=>{if(player.playing)player.start(player.getPos())},150)};
+ return new Promise((resolve,reject)=>{
+  abortAudio=()=>{cleanup();reject(Error('cancelled'))};
+  go.onclick=async()=>{
+   go.disabled=mix.disabled=seek.disabled=pl.disabled=true;player.pause();clearInterval(timer);
+   log(`Blend chosen: ${Math.round(b*100)}% smoothed-mask output, ${Math.round((1-b)*100)}% processed result.`);
+   try{const out=blendTwoChunk(A,B,b,0,n);cleanup();resolve(out)}catch(e){cleanup();reject(e)}}})}
 
 function enhRms(chs){let s=0,n=0;for(const d of chs){for(let i=0;i<d.length;i++)s+=d[i]*d[i];n+=d.length}return Math.sqrt(s/(n||1))||1}
 function enhResample(chs,inRate,outRate){
@@ -1778,9 +1806,8 @@ async function buildEnhancedAudio(mp,info,a,base){
  log('Pass 2 of 2: using the pass 1 result as the input.');
  const parts=await enhanceWav(makeWav(first1.ch,first1.rate,wBits),AM,{parts:true});
  const out={rate:parts.rate};
- // The samples the preview played, plus the final spectral restoration (missing content added back from the original); the artifact volume is chosen in a second preview after GO!.
- const origCh=src.sampleRate===parts.rate?src.channels:enhResample(src.channels,src.sampleRate,parts.rate);
- out.ch=await chooseBlend(parts.dry,parts.wet,parts.rate,parts.bits,AM,origCh);
+ // The samples the preview played, then the blend between this page's processed result and the smoothed-mask output is chosen in a second preview after GO!.
+ out.ch=await chooseBlend(parts.dry,parts.wet,parts.rate,parts.bits,AM);
  const pick=await pickAudioEnc(nc,out.rate);
  if(!pick)throw Error('this browser has no audio encoder for '+nc+' channel(s)');
  if(pick.rate!==out.rate){log(`Note: this browser cannot store ${out.rate} Hz in an MP4, so only the final encode is converted to ${pick.rate} Hz.`);
@@ -1866,7 +1893,7 @@ async function runAudio(){
   wavIn=makeWav(src.channels,src.sampleRate,fmt.bits,true,fmt.int32);inInfo=`decoded to WAV at the source's ${src.sampleRate} Hz, ${fmtName(fmt)}`}
  log(`Audio mode: ${amode}, input ${inInfo}.`);
  let wav;
- const blendWav=async buf=>{const p=await enhanceWav(await firstPass(buf,AM),AM,{parts:true});const ow=parseWav(buf),oc=ow&&ow.channels&&ow.channels.length?(ow.sampleRate===p.rate?ow.channels:enhResample(ow.channels,ow.sampleRate,p.rate)):null;return makeWav(await chooseBlend(p.dry,p.wet,p.rate,fmt.int32?32:fmt.bits,AM,oc),p.rate,fmt.bits,true,fmt.int32)};
+ const blendWav=async buf=>{const p=await enhanceWav(await firstPass(buf,AM),AM,{parts:true});return makeWav(await chooseBlend(p.dry,p.wet,p.rate,fmt.int32?32:fmt.bits,AM),p.rate,fmt.bits,true,fmt.int32)};
  try{wav=$('aenh').checked?await blendWav(wavIn):wavIn}
  catch(e){
   if(e&&e.message==='cancelled')throw e;
